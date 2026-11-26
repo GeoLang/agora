@@ -345,7 +345,8 @@ of it come back only to a caller who can edit.
 
 The layer is checked against `GET {GEOPLUMB_URL}/layers` while the create is
 still in flight, so a name geoplumb does not serve is a 422 naming it rather
-than a watch that fails every interval. A geoplumb that does not answer is a
+than a watch that fails every interval. A layer whose `kind` in that list is
+`vector` is a 422 too, since a watch reduces raster pixel values. A geoplumb that does not answer is a
 503, since a watch stored against an unchecked layer is a watch nobody knows is
 broken.
 

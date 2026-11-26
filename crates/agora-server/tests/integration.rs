@@ -5297,9 +5297,9 @@ async fn an_unknown_query_key_on_either_socket_is_refused() {
 
 // ── Region watches ────────────────────────────────────────────────────────
 
-/// The one layer the geoplumb stub serves, so a watch naming anything else is
-/// an unknown layer.
 const STUB_LAYER: &str = "hillshade";
+
+const STUB_VECTOR_LAYER: &str = "parcels";
 
 /// The reduction the stub answers with unless a test says otherwise.
 const STUB_COUNT: i64 = 4096;
@@ -5321,7 +5321,10 @@ struct GeoplumbStubState {
 }
 
 async fn stub_layers() -> axum::Json<Value> {
-    axum::Json(json!([{"name": STUB_LAYER, "source": "cog", "collection": null}]))
+    axum::Json(json!([
+        {"name": STUB_LAYER, "source": "cog", "collection": null, "kind": "raster"},
+        {"name": STUB_VECTOR_LAYER, "source": "gpkg", "collection": null, "kind": "vector"}
+    ]))
 }
 
 async fn stub_zonal(
@@ -5732,6 +5735,37 @@ async fn a_watch_naming_a_layer_geoplumb_does_not_serve_is_refused() {
             .contains("no-such-layer"),
         "the refusal did not name the layer: {refusal}"
     );
+}
+
+#[tokio::test]
+async fn a_watch_on_a_vector_layer_is_refused_and_one_on_a_raster_layer_is_created() {
+    let stub = spawn_geoplumb_stub().await;
+    let app = spawn_app_with_geoplumb(&stub).await;
+    let owner_token = platform_token(&fresh_user());
+    let document_id = create_document(&app, &owner_token, "basin").await;
+
+    let mut body = watch_body();
+    body["layer"] = json!(STUB_VECTOR_LAYER);
+    let response = create_watch(&app, &owner_token, document_id, &body).await;
+    assert_eq!(response.status(), 422);
+    let refusal: Value = response.json().await.expect("json body");
+    assert!(
+        refusal["error"]
+            .as_str()
+            .expect("a reason")
+            .contains("vector layer"),
+        "the refusal did not say the layer is a vector layer: {refusal}"
+    );
+
+    created_watch(&app, &owner_token, document_id, &watch_body()).await;
+    let listed: Value = list_watches(&app, &owner_token, document_id)
+        .await
+        .json()
+        .await
+        .expect("json");
+    let listed = listed.as_array().expect("an array");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["layer"], STUB_LAYER);
 }
 
 #[tokio::test]

@@ -37,6 +37,9 @@
 
 ### Fixed
 
+- 2026-11-26: **a watch on a geoplumb vector layer is refused** with a 422. The
+  `kind` of each `GET {GEOPLUMB_URL}/layers` entry must be `raster`. A layer
+  list with no `kind` on an entry is a 503.
 - 2026-11-04: **the README and docs page now match resume and attachments**. A
   resume past 4 MiB of missed ops gets a snapshot, and the Limits table lists
   that cap. Attachments are described as images and GeoJSON files.

@@ -108,9 +108,7 @@ impl Geoplumb {
         Self::new(&url).map(Some)
     }
 
-    /// Whether geoplumb serves this layer. An `Err` is geoplumb not answering,
-    /// which refuses the create rather than storing a watch nothing can run.
-    async fn serves_layer(&self, layer: &str) -> Result<bool, ApiError> {
+    async fn layer_kind(&self, layer: &str) -> Result<Option<LayerKind>, ApiError> {
         let unreachable = || ApiError::service_unavailable("could not reach geoplumb");
         let response = self
             .client
@@ -124,12 +122,13 @@ impl Geoplumb {
         let body = read_capped_body(response, MAX_LAYERS_BYTES)
             .await
             .ok_or_else(unreachable)?;
-        let body: Value = serde_json::from_slice(&body).map_err(|_| unreachable())?;
-        let listed = body.as_array().ok_or_else(unreachable)?;
+        let listed: Vec<ListedLayer> = serde_json::from_slice(&body).map_err(|_| {
+            ApiError::service_unavailable("geoplumb answered a layer list agora could not read")
+        })?;
         Ok(listed
-            .iter()
-            .filter_map(|entry| entry.get("name").and_then(Value::as_str))
-            .any(|name| name == layer))
+            .into_iter()
+            .find(|entry| entry.name == layer)
+            .map(|entry| entry.kind))
     }
 
     /// Reduce one region over one layer. The `Err` is what the run records as
@@ -185,6 +184,19 @@ struct ZonalRow {
 #[derive(Debug, Deserialize)]
 struct ZonalResponse {
     rows: Vec<ZonalRow>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum LayerKind {
+    Raster,
+    Vector,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListedLayer {
+    name: String,
+    kind: LayerKind,
 }
 
 /// The one number a watch keeps out of a reduction. `None` where the region
@@ -439,11 +451,20 @@ pub async fn create_watch(
         return Err(ApiError::bad_request("invalid webhook secret"));
     }
 
-    if !geoplumb.serves_layer(&request.layer).await? {
-        return Err(ApiError::unprocessable_entity(format!(
-            "geoplumb serves no layer {}",
-            request.layer
-        )));
+    match geoplumb.layer_kind(&request.layer).await? {
+        None => {
+            return Err(ApiError::unprocessable_entity(format!(
+                "geoplumb serves no layer {}",
+                request.layer
+            )));
+        }
+        Some(LayerKind::Vector) => {
+            return Err(ApiError::unprocessable_entity(format!(
+                "{} is a vector layer, and a watch reduces the pixel values of a raster layer",
+                request.layer
+            )));
+        }
+        Some(LayerKind::Raster) => {}
     }
 
     let watch_id = Uuid::new_v4();
