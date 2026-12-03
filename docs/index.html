@@ -132,7 +132,7 @@ footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color
 <div class="card">
 <h3>Region Watches</h3>
 <ul>
-<li>A GeoJSON region reduced over one Geoplumb layer on a schedule</li>
+<li>A GeoJSON region reduced over one Geoplumb raster layer on a schedule</li>
 <li>Reducers: mean, min, max, sum, count</li>
 <li>Crossing a threshold notifies every member</li>
 <li>An optional signed webhook carries the same event out</li>
@@ -206,6 +206,7 @@ PLATFORM_JWT_SECRET=... DATABASE_URL=postgres://... cargo run -p agora-server
 
 # or the image a v* tag publishes
 docker pull ghcr.io/geolang/agora:latest</pre>
+<p>With a platform bearer token, try <a href="https://github.com/GeoLang/agora#running">creating and listing shared maps</a>.</p>
 <table>
 <thead><tr><th>Variable</th><th>Required</th><th>Meaning</th></tr></thead>
 <tbody>
