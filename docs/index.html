@@ -1,73 +1,53 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Agora: live map collaboration</title>
-<style>
-*{margin:0;padding:0;box-sizing:border-box}
-:root{--bg:#0d1117;--card:#161b22;--border:#30363d;--text:#c9d1d9;--heading:#f0f6fc;--accent:#58a6ff;--accent2:#3fb950;--muted:#8b949e;--red:#f85149}
-body{background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;line-height:1.6}
-a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-.container{max-width:1100px;margin:0 auto;padding:0 24px}
-header{border-bottom:1px solid var(--border);padding:64px 0 40px;text-align:center}
-header h1{font-size:3.5rem;color:var(--heading);margin-bottom:12px}
-header .tagline{font-size:1.3rem;color:var(--muted);max-width:750px;margin:0 auto}
-.badges{margin-top:20px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
-.badges img{height:24px}
-.hero{display:flex;gap:16px;justify-content:center;margin-top:28px;flex-wrap:wrap}
-.hero a{background:var(--accent);color:#fff;padding:12px 28px;border-radius:6px;font-weight:600;font-size:1rem;transition:opacity .2s}
-.hero a:hover{text-decoration:none;opacity:.85}
-.hero a.secondary{background:var(--card);border:1px solid var(--border)}
-section{padding:56px 0}
-section h2{font-size:1.9rem;color:var(--heading);margin-bottom:28px;border-bottom:1px solid var(--border);padding-bottom:10px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
-.card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:20px}
-.card h3{color:var(--heading);margin-bottom:8px;font-size:1.1rem}
-.card ul{list-style:none;padding:0;margin:0}
-.card ul li{padding:3px 0;color:var(--text);font-size:.9rem}
-.card ul li::before{content:"✓ ";color:var(--accent2);font-weight:bold}
-code{background:#1c2128;padding:2px 6px;border-radius:4px;font-size:.85em;color:#f0f6fc}
-pre{background:#1c2128;border:1px solid var(--border);border-radius:8px;padding:16px;overflow-x:auto;font-size:.85rem;color:#f0f6fc;margin:12px 0}
-table{width:100%;border-collapse:collapse;margin:12px 0}
-th,td{padding:12px 16px;text-align:left;border-bottom:1px solid var(--border);font-size:.9rem}
-th{color:var(--heading);background:var(--card);position:sticky;top:0}
-footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color:var(--muted);font-size:.85rem}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:16px;margin-top:24px}
-.stat{text-align:center;padding:20px;background:var(--card);border:1px solid var(--border);border-radius:8px}
-.stat .num{font-size:2rem;color:var(--heading);font-weight:bold}
-.stat .label{color:var(--muted);font-size:.85rem;margin-top:4px}
-@media(max-width:600px){header h1{font-size:2.2rem}.grid{grid-template-columns:1fr}}
-</style>
+<meta name="description" content="Everyone edits one map at the same time. A single JSON document holds the layers, annotations, bookmarks, comments and sensor assets, and Agora orders every edit and sends it to everyone who has the document open.">
+<link rel="stylesheet" href="/assets/geolang-pages.css">
 </head>
 <body>
-<header>
-<div class="container">
-<h1>Agora</h1>
-<p class="tagline">Everyone edits one map at the same time. A single JSON document holds the layers, annotations, bookmarks, comments and sensor assets, and Agora orders every edit and sends it to everyone who has the document open.</p>
-<div class="badges">
-<img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License">
-<img src="https://img.shields.io/badge/Rust-2024-orange" alt="Rust">
-<img src="https://github.com/GeoLang/agora/actions/workflows/ci.yml/badge.svg" alt="CI">
-</div>
-<div class="hero">
-<a href="https://github.com/GeoLang/agora">GitHub</a>
-<a href="https://github.com/GeoLang/agora#running" class="secondary">Running</a>
-<a href="#api" class="secondary">API</a>
-</div>
-<div class="stats">
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+    <nav class="site-nav container" aria-label="Main">
+        <a class="site-brand" href="./">Agora</a>
+        <div class="nav-links">
+            <a href="/#projects">All projects</a>
+            <a href="#overview">Overview</a>
+            <a href="#api">REST API</a>
+            <a class="nav-source" href="https://github.com/GeoLang/agora">GitHub</a>
+        </div>
+    </nav>
+</header>
+
+<main id="main">
+<section class="hero">
+    <div class="hero-content container">
+        <h1><span>Agora</span></h1>
+        <p class="hero-sub">Everyone edits one map at the same time. A single JSON document holds the layers, annotations, bookmarks, comments and sensor assets, and Agora orders every edit and sends it to everyone who has the document open.</p>
+        <div class="hero-actions">
+            <a class="btn btn-accent" href="#overview">Overview</a>
+            <a class="btn" href="https://github.com/GeoLang/agora#running">Running</a>
+            <a class="btn" href="#api">API</a>
+        </div>
+        <div class="stats">
 <div class="stat"><div class="num">1</div><div class="label">Ordered op stream per document</div></div>
 <div class="stat"><div class="num">2</div><div class="label">Member roles: view, edit</div></div>
 <div class="stat"><div class="num">10</div><div class="label">Postgres tables</div></div>
 <div class="stat"><div class="num">12</div><div class="label">Hours a share link session token lasts</div></div>
 </div>
-</div>
-</header>
+    </div>
+</section>
 
-<section>
+<section id="overview">
 <div class="container">
 <h2>How It Works</h2>
-<p>A document is one JSON object. Clients connect over a WebSocket and send operations. The server gives every operation a sequence number before sending it to every client on the document, and the last writer on a key wins. Every 256 ops the merged document is folded into a checkpoint beside the op log, and the last 4096 ops per document are kept, so a rejoining client replays the ops it missed instead of taking a fresh snapshot, unless they reach back past that tail or come to more than 4 MiB. Agora runs as a single instance and is the only writer to its database.</p>
+<ul>
+<li>Each map document is a JSON object. Agora numbers WebSocket operations and broadcasts them to every client on the document. The last writer on a key wins.</li>
+<li>Agora checkpoints every 256 operations and keeps the latest 4,096. Rejoining clients replay missed operations within that window and up to 4 MiB. Clients outside either limit receive a fresh snapshot.</li>
+<li>One Agora instance writes to the database.</li>
+</ul>
 </div>
 </section>
 
@@ -165,7 +145,7 @@ footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color
 <section id="api">
 <div class="container">
 <h2>REST API</h2>
-<table>
+<div aria-label="REST API" class="table-scroll" role="region" tabindex="0"><table>
 <thead>
 <tr><th>Method</th><th>Endpoint</th><th>Description</th></tr>
 </thead>
@@ -191,7 +171,7 @@ footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color
 <tr><td>GET</td><td><code>/feeds/ws</code></td><td>WebSocket a sensor feed sends its readings on</td></tr>
 <tr><td>GET</td><td><code>/health</code></td><td>Health check</td></tr>
 </tbody>
-</table>
+</table></div>
 <p style="margin-top:16px;color:var(--muted)">Bodies and query strings are read strictly: a key the route does not define is refused, so a misspelling is an error rather than a silent no-op. In the platform Compose stack, nginx serves all of this under <code>/agora/</code>.</p>
 </div>
 </section>
@@ -207,7 +187,7 @@ PLATFORM_JWT_SECRET=... DATABASE_URL=postgres://... cargo run -p agora-server
 # or the image a v* tag publishes
 docker pull ghcr.io/geolang/agora:latest</pre>
 <p>With a platform bearer token, try <a href="https://github.com/GeoLang/agora#running">creating and listing shared maps</a>.</p>
-<table>
+<div aria-label="Quick Start" class="table-scroll" role="region" tabindex="0"><table>
 <thead><tr><th>Variable</th><th>Required</th><th>Meaning</th></tr></thead>
 <tbody>
 <tr><td><code>PLATFORM_JWT_SECRET</code></td><td>yes</td><td>Shared HS256 secret, 32 bytes or more, the same one the other platform services validate</td></tr>
@@ -216,16 +196,23 @@ docker pull ghcr.io/geolang/agora:latest</pre>
 <tr><td><code>PTOLEMY_URL</code></td><td>no</td><td>Ptolemy's base url. Unset, project roles grant nothing and only the members table reaches a document</td></tr>
 <tr><td><code>GEOPLUMB_URL</code></td><td>no</td><td>Geoplumb's base url. Unset, region watches are off and creating one is a 400</td></tr>
 </tbody>
-</table>
+</table></div>
 </div>
 </section>
+</main>
 
-<footer>
-<div class="container">
+<footer class="site-footer">
+    <div class="footer-inner container">
+        <div>
 <p>Agora is free software under the <a href="https://github.com/GeoLang/agora/blob/master/LICENSE">AGPL-3.0 license</a>.</p>
-<p style="margin-top:8px">Made by <a href="https://github.com/GeoLang">GeoLang</a>.</p>
-<p>&copy; 2026 Grok Image Compression Inc. Licensed under AGPL-3.0-or-later.</p>
-</div>
+<p style="margin-top:8px">Made by <a href="/">GeoLang</a>.</p>
+<p>© 2026 Grok Image Compression Inc. Licensed under AGPL-3.0-or-later.</p>
+        </div>
+        <div class="footer-links">
+            <a href="/#projects">All projects</a>
+            <a href="https://github.com/GeoLang/agora/actions/workflows/ci.yml">CI status</a>
+        </div>
+    </div>
 </footer>
 </body>
 </html>
