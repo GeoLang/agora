@@ -334,6 +334,28 @@ impl WebsocketClient {
         message
     }
 
+    /// The next message of one kind, past any others.
+    async fn skip_to(&mut self, kind: &str) -> Value {
+        loop {
+            let message = self.next_message().await;
+            if message["type"] == kind {
+                return message;
+            }
+        }
+    }
+
+    async fn expect_access_ended(&mut self) {
+        let error = self.skip_to("error").await;
+        assert_eq!(error["reason"], "access to this document ended");
+        let last = tokio::time::timeout(MESSAGE_TIMEOUT, self.stream.next())
+            .await
+            .expect("the server kept the socket open");
+        assert!(
+            matches!(last, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
+            "{last:?}"
+        );
+    }
+
     async fn send_op(&mut self, client_seq: i64, key: &str, value: Value) {
         self.send(json!({"type": "op", "clientSeq": client_seq, "key": key, "value": value}))
             .await;
@@ -935,6 +957,81 @@ async fn a_share_link_admits_an_anonymous_reader_until_it_is_revoked() {
         Some(403),
         "a revoked link still opened a connection"
     );
+}
+
+#[tokio::test]
+async fn revoking_a_link_closes_the_connections_it_opened() {
+    let app = spawn_app().await;
+    let token = platform_token(&fresh_user());
+    let document_id = create_document(&app, &token, "shared").await;
+    let link = mint_link(&app, &token, document_id, "edit").await;
+    let guest_token = resolve_link(&app, &link).await["sessionToken"]
+        .as_str()
+        .expect("a session token")
+        .to_string();
+    let mut owner = open(&app, document_id, &token, None).await;
+    expect_join(&mut owner).await;
+    let mut guest = open(&app, document_id, &guest_token, None).await;
+    expect_join(&mut guest).await;
+
+    app.client
+        .delete(format!("{}/links/{link}", app.http_base))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("revoke");
+
+    guest.expect_access_ended().await;
+    // the owner's own connection stays, and the guest leaves the peer list
+    loop {
+        let peers = owner.skip_to("peers").await;
+        if peers["peers"].as_array().expect("peers").len() == 1 {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn removing_a_member_closes_their_connection() {
+    let app = spawn_app().await;
+    let token = platform_token(&fresh_user());
+    let member = fresh_user();
+    let document_id = create_document(&app, &token, "team map").await;
+    set_member(&app, &token, document_id, &member, "edit").await;
+    let mut client = open(&app, document_id, &platform_token(&member), None).await;
+    expect_join(&mut client).await;
+
+    remove_member(&app, &token, document_id, &member).await;
+
+    client.expect_access_ended().await;
+}
+
+#[tokio::test]
+async fn a_changed_role_applies_to_an_open_connection() {
+    let app = spawn_app().await;
+    let token = platform_token(&fresh_user());
+    let member = fresh_user();
+    let document_id = create_document(&app, &token, "team map").await;
+    set_member(&app, &token, document_id, &member, "edit").await;
+    let mut client = open(&app, document_id, &platform_token(&member), None).await;
+    expect_join(&mut client).await;
+
+    set_member(&app, &token, document_id, &member, "view").await;
+    assert_eq!(client.skip_to("snapshot").await["role"], "view");
+    client
+        .send_op(1, "layers/roads", json!({"order": "a0"}))
+        .await;
+    assert_eq!(
+        client.skip_to("error").await["reason"],
+        "edit role required"
+    );
+
+    set_member(&app, &token, document_id, &member, "edit").await;
+    assert_eq!(client.skip_to("snapshot").await["role"], "edit");
+    client
+        .send_op(2, "layers/roads", json!({"order": "a0"}))
+        .await;
+    assert_eq!(client.skip_to("ack").await["clientSeq"], 2);
 }
 
 #[tokio::test]
@@ -3764,6 +3861,39 @@ async fn a_refusing_ptolemy_leaves_only_the_members_table_role() {
         200,
         "a direct member lost access to a refusal that was not about them"
     );
+}
+
+#[tokio::test]
+async fn a_dropped_project_membership_closes_the_connection_but_an_outage_does_not() {
+    let stub = spawn_ptolemy_stub().await;
+    let projects = ProjectAccess::new(&stub.base_url, TEST_CACHE_TTL, TEST_PTOLEMY_TIMEOUT)
+        .expect("the stub url is usable");
+    let auth = AuthConfig::new(TEST_SECRET).expect("test secret is long enough");
+    let app = serve(
+        AppState::new(test_pool().await, auth)
+            .with_projects(projects)
+            .with_access_check_interval(Duration::from_millis(100)),
+    )
+    .await;
+    let project_id = Uuid::new_v4();
+    let owner = fresh_user();
+    let project_only = fresh_user();
+    stub.grant(project_id, &owner, "editor");
+    stub.grant(project_id, &project_only, "editor");
+    let document_id =
+        create_document_in_project(&app, &platform_token(&owner), "linked", project_id).await;
+    let mut client = open(&app, document_id, &platform_token(&project_only), None).await;
+    expect_join(&mut client).await;
+
+    stub.answer_with(503);
+    let calls_before_the_outage_was_seen = stub.calls();
+    tokio::time::sleep(TEST_CACHE_TTL * 3).await;
+    assert!(stub.calls() > calls_before_the_outage_was_seen);
+    assert_eq!(client.try_next_message().await, None);
+
+    stub.behaviour().status = None;
+    stub.revoke(project_id, &project_only);
+    client.expect_access_ended().await;
 }
 
 #[tokio::test]

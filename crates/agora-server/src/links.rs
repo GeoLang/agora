@@ -101,6 +101,7 @@ pub async fn revoke_link(
         .bind(&token_hash)
         .execute(&state.pool)
         .await?;
+    state.rooms.access_changed(document_id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

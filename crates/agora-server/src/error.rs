@@ -27,6 +27,15 @@ impl ApiError {
         }
     }
 
+    /// Whether the credential itself was refused, as opposed to a check that
+    /// could not be made.
+    pub fn refuses_the_caller(&self) -> bool {
+        matches!(
+            self.status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        )
+    }
+
     pub fn not_found(message: &'static str) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,

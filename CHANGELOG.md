@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- 2026-12-17: **an open socket loses access when the user does**. A removed or
+  demoted member, a guest on a revoked link and a user dropped from the project
+  kept their role until the socket closed. Changes made in agora apply at once, and
+  an expired token or a membership dropped in ptolemy within about 90 seconds. A
+  changed role sends a new `snapshot`, lost access closes the socket. A viewer older
+  than this date keeps retrying with its expired token, so update viewtopia too.
+
 ### Added
 
 - 2026-10-19: **attachments take `application/geo+json`**, for a viewer layer

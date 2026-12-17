@@ -20,6 +20,7 @@ pub mod webhooks;
 pub mod ws;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::FromRef;
@@ -29,6 +30,7 @@ use sqlx::migrate::MigrateError;
 use tower_http::cors::CorsLayer;
 
 use crate::auth::AuthConfig;
+use crate::limits::ACCESS_CHECK_INTERVAL;
 use crate::projects::ProjectAccess;
 use crate::room::RoomRegistry;
 use crate::watches::Geoplumb;
@@ -55,6 +57,7 @@ pub struct AppState {
     /// How a tripped watch's alerts are delivered. Refuses the platform's own
     /// network unless [`AppState::with_webhooks`] says otherwise.
     pub webhooks: Webhooks,
+    pub access_check_interval: Duration,
 }
 
 impl AppState {
@@ -69,6 +72,7 @@ impl AppState {
             projects: None,
             geoplumb: None,
             webhooks: Webhooks::refusing_private_hosts(),
+            access_check_interval: ACCESS_CHECK_INTERVAL,
         }
     }
 
@@ -84,6 +88,11 @@ impl AppState {
 
     pub fn with_webhooks(mut self, webhooks: Webhooks) -> Self {
         self.webhooks = webhooks;
+        self
+    }
+
+    pub fn with_access_check_interval(mut self, interval: Duration) -> Self {
+        self.access_check_interval = interval;
         self
     }
 }

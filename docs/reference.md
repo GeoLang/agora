@@ -541,6 +541,13 @@ load without costing anyone a consistent document.
 A `snapshot` also tells a client its own `actor` and `role`, so it can filter
 itself out of the peer list and know it is read only before an op is refused.
 
+The token and the role are checked again while the socket is open: at once when a
+member, the document's project or a share link is changed through agora, and every
+60 seconds for a token that expired or a project membership dropped in ptolemy. A
+changed role sends a `snapshot` with the new one. A client that lost access gets an
+`error` with `access to this document ended`, then the socket closes. Nothing changes
+while ptolemy or the database does not answer.
+
 Presence is relayed and never stored. The `actor` is set by the server, so a
 client cannot present itself as somebody else, and presence is never sent back to
 the peer that produced it. The exclusion is per connection, so two tabs of one
@@ -594,10 +601,8 @@ token is returned once when it is minted and never again.
 
 ## Revoking a share link
 
-Revoking stops link resolution and stops any new websocket connection using a
-session token from that link. A connection already open on a revoked link keeps
-working until it drops. Close the tab or restart agora to cut one off
-immediately.
+Revoking stops link resolution, closes every websocket opened with a session token
+from that link and refuses new ones.
 
 ## Storage
 

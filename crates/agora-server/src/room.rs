@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, broadcast, watch};
 use uuid::Uuid;
 
 use crate::assets::{AssetTracker, load_tracker};
@@ -15,6 +15,7 @@ use crate::limits::{
 };
 use crate::notifications::record_comment_mentions;
 use crate::protocol::{AppliedOp, BatchOp, OpValue, Peer, ServerMessage};
+use crate::role::DocumentRole;
 use crate::state::{
     DocumentState, KeyError, META_NAME_KEY, op_value_within_cap, parse_key, valid_name,
 };
@@ -117,6 +118,7 @@ pub struct Room {
     sender: broadcast::Sender<RoomEvent>,
     inner: Mutex<RoomInner>,
     assets: Mutex<AssetTracker>,
+    access: watch::Sender<()>,
 }
 
 impl Room {
@@ -140,6 +142,7 @@ impl Room {
                 peers: Vec::new(),
             }),
             assets: Mutex::new(assets),
+            access: watch::Sender::new(()),
         })
     }
 
@@ -166,6 +169,23 @@ impl Room {
     /// the ones that just flipped.
     pub async fn mark_assets_offline(&self, now: OffsetDateTime) -> Vec<String> {
         self.assets.lock().await.go_offline(now)
+    }
+
+    /// Marked whenever who may reach the document changed.
+    pub fn access_changes(&self) -> watch::Receiver<()> {
+        self.access.subscribe()
+    }
+
+    pub async fn set_role(&self, connection_id: u64, role: DocumentRole) {
+        let mut inner = self.inner.lock().await;
+        for entry in &mut inner.peers {
+            if entry.connection_id == connection_id {
+                entry.peer.role = role;
+            }
+        }
+        self.relay(&ServerMessage::Peers {
+            peers: inner.peer_list(),
+        });
     }
 
     pub async fn snapshot(&self) -> (i64, Value) {
@@ -480,6 +500,14 @@ impl RoomRegistry {
     /// reading is fanned out through. A document nobody is looking at has none.
     pub async fn loaded(&self, document_id: Uuid) -> Option<Arc<Room>> {
         self.rooms.lock().await.get(&document_id).map(Arc::clone)
+    }
+
+    /// Have every open connection on the document check its access again. Call
+    /// it after the change is committed.
+    pub async fn access_changed(&self, document_id: Uuid) {
+        if let Some(room) = self.loaded(document_id).await {
+            room.access.send_replace(());
+        }
     }
 
     /// Every loaded room, so the stale sweep can walk them without holding the

@@ -384,6 +384,7 @@ pub async fn set_document_project(
         return Err(ApiError::not_found("no such document"));
     }
     transaction.commit().await?;
+    state.rooms.access_changed(document_id).await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -453,6 +454,7 @@ pub async fn set_member(
     .execute(&mut *transaction)
     .await?;
     transaction.commit().await?;
+    state.rooms.access_changed(document_id).await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -485,6 +487,7 @@ pub async fn remove_member(
         .execute(&mut *transaction)
         .await?;
     transaction.commit().await?;
+    state.rooms.access_changed(document_id).await;
 
     Ok(StatusCode::NO_CONTENT)
 }

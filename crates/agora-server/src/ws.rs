@@ -9,7 +9,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use sqlx::PgPool;
 use time::OffsetDateTime;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::time::{MissedTickBehavior, interval, timeout};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -18,8 +19,8 @@ use crate::auth::{AGORA_WRITE_SCOPE, VerificationError, websocket_token};
 use crate::documents::{effective_role, project_grant};
 use crate::error::ApiError;
 use crate::limits::{
-    DIRECT_CHANNEL_CAPACITY, MAX_BATCH_OPS, MAX_INBOUND_FRAME_BYTES, MAX_PRESENCE_BYTES,
-    MAX_REPLAY_BYTES, RateLimiter,
+    ACCESS_ENDED_GRACE, DIRECT_CHANNEL_CAPACITY, MAX_BATCH_OPS, MAX_INBOUND_FRAME_BYTES,
+    MAX_PRESENCE_BYTES, MAX_REPLAY_BYTES, RateLimiter,
 };
 use crate::links::live_link;
 use crate::protocol::{ClientMessage, Peer, ServerMessage};
@@ -40,18 +41,25 @@ pub struct WebsocketQuery {
     token: Option<String>,
 }
 
-#[derive(Clone)]
 struct Identity {
     actor: String,
     name: String,
     role: DocumentRole,
+    /// Ptolemy did not answer, so a wider role from the project may be missing.
+    project_unanswered: bool,
+}
+
+#[derive(Clone)]
+struct Connection {
+    id: u64,
+    actor: String,
+    role: watch::Receiver<DocumentRole>,
 }
 
 /// Either a platform caller with a role on this document or a live share link
 /// visitor. Everything else is refused before the handshake completes.
 ///
-/// The role is fixed here for the life of the connection, project half included,
-/// which is what it already was for the members half.
+/// [`follow_access`] asks this again for as long as the connection is open.
 async fn authenticate(
     state: &AppState,
     document_id: Uuid,
@@ -62,11 +70,18 @@ async fn authenticate(
             let grant = project_grant(state, document_id, &caller).await?;
             let role = effective_role(&state.pool, document_id, &caller.user_id, grant)
                 .await?
-                .ok_or_else(|| ApiError::forbidden("not a member of this document"))?;
+                .ok_or_else(|| {
+                    if grant.is_unanswered() {
+                        ApiError::service_unavailable("project membership could not be checked")
+                    } else {
+                        ApiError::forbidden("not a member of this document")
+                    }
+                })?;
             return Ok(Identity {
                 actor: caller.user_id,
                 name: caller.name,
                 role,
+                project_unanswered: grant.is_unanswered(),
             });
         }
         Err(VerificationError::MissingScope) => {
@@ -91,6 +106,7 @@ async fn authenticate(
             actor: claims.sub,
             name: GUEST_NAME.to_string(),
             role: link.role,
+            project_unanswered: false,
         });
     }
 
@@ -105,8 +121,9 @@ pub async fn websocket(
 ) -> Result<Response, ApiError> {
     let document_id = query.doc;
     let token = websocket_token(&headers, query.token.as_deref())
-        .ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
-    let identity = authenticate(&state, document_id, token).await?;
+        .ok_or_else(|| ApiError::unauthorized("missing bearer token"))?
+        .to_string();
+    let identity = authenticate(&state, document_id, &token).await?;
     let since = match query.since {
         Some(since) => {
             Some(i64::try_from(since).map_err(|_| ApiError::bad_request("since out of range"))?)
@@ -120,7 +137,7 @@ pub async fn websocket(
         .protocols([platform_auth::BEARER_SUBPROTOCOL])
         .max_message_size(MAX_INBOUND_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            run(state, socket, document_id, since, identity).await;
+            run(state, socket, document_id, since, identity, &token).await;
         }))
 }
 
@@ -130,6 +147,7 @@ async fn run(
     document_id: Uuid,
     since: Option<i64>,
     identity: Identity,
+    token: &str,
 ) {
     let peer = Peer {
         actor: identity.actor.clone(),
@@ -166,29 +184,75 @@ async fn run(
     }
 
     let (direct_sender, direct_receiver) = mpsc::channel(DIRECT_CHANNEL_CAPACITY);
+    let closing_sender = direct_sender.clone();
     let room = Arc::clone(&joined.room);
+    let (role_sender, role) = watch::channel(identity.role);
+    let connection = Connection {
+        id: joined.connection_id,
+        actor: identity.actor,
+        role,
+    };
     let mut sending = tokio::spawn(send_loop(
         sink,
         Arc::clone(&room),
         joined.receiver,
         direct_receiver,
-        joined.connection_id,
-        identity.clone(),
+        connection.clone(),
     ));
 
-    tokio::select! {
-        _ = &mut sending => {}
-        _ = receive_loop(
+    let access_ended = tokio::select! {
+        _ = &mut sending => false,
+        () = receive_loop(
             &state,
             &room,
-            &identity,
-            joined.connection_id,
+            &connection,
             stream,
             direct_sender,
-        ) => {}
+        ) => false,
+        () = follow_access(&state, &room, token, joined.connection_id, &role_sender) => true,
+    };
+    if access_ended {
+        refuse(&closing_sender, "access to this document ended");
+        // the send loop closes the socket once no sender is left
+        drop(closing_sender);
+        let _ = timeout(ACCESS_ENDED_GRACE, &mut sending).await;
     }
     sending.abort();
     state.rooms.leave(document_id, joined.connection_id).await;
+}
+
+/// Check the token and the role again after every access change and on a timer,
+/// and return once the caller may no longer read the document. A check that
+/// could not be made changes nothing.
+async fn follow_access(
+    state: &AppState,
+    room: &Room,
+    token: &str,
+    connection_id: u64,
+    role: &watch::Sender<DocumentRole>,
+) {
+    let mut changes = room.access_changes();
+    // the first tick is immediate, which covers a change made while joining
+    let mut checks = interval(state.access_check_interval);
+    checks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = checks.tick() => {}
+            _ = changes.changed() => {}
+        }
+        let current = match authenticate(state, room.document_id, token).await {
+            Ok(identity) => identity,
+            Err(error) if error.refuses_the_caller() => return,
+            Err(_) => continue,
+        };
+        let held = *role.borrow();
+        let narrowed_without_an_answer = current.project_unanswered && held.can_edit();
+        if current.role == held || narrowed_without_an_answer {
+            continue;
+        }
+        role.send_replace(current.role);
+        room.set_role(connection_id, current.role).await;
+    }
 }
 
 fn join_refusal(error: &JoinError) -> &'static str {
@@ -237,7 +301,14 @@ async fn document_messages(
     state: serde_json::Value,
     identity: &Identity,
 ) -> Vec<ServerMessage> {
-    let snapshot = || vec![snapshot_message(seq, state.clone(), identity)];
+    let snapshot = || {
+        vec![snapshot_message(
+            seq,
+            state.clone(),
+            &identity.actor,
+            identity.role,
+        )]
+    };
     let Some(since) = since else {
         return snapshot();
     };
@@ -280,12 +351,17 @@ async fn watches_message(pool: &PgPool, document_id: Uuid) -> ServerMessage {
     ServerMessage::Watches { watches }
 }
 
-fn snapshot_message(seq: i64, state: serde_json::Value, identity: &Identity) -> ServerMessage {
+fn snapshot_message(
+    seq: i64,
+    state: serde_json::Value,
+    actor: &str,
+    role: DocumentRole,
+) -> ServerMessage {
     ServerMessage::Snapshot {
         seq,
         state,
-        actor: identity.actor.clone(),
-        role: identity.role,
+        actor: actor.to_string(),
+        role,
     }
 }
 
@@ -294,8 +370,7 @@ async fn send_loop(
     room: Arc<Room>,
     mut fanned: broadcast::Receiver<RoomEvent>,
     mut direct: mpsc::Receiver<Arc<str>>,
-    connection_id: u64,
-    identity: Identity,
+    mut connection: Connection,
 ) {
     loop {
         let text = tokio::select! {
@@ -304,21 +379,29 @@ async fn send_loop(
                 None => break,
             },
             relayed = fanned.recv() => match relayed {
-                Ok(event) if event.skip_connection == Some(connection_id) => continue,
+                Ok(event) if event.skip_connection == Some(connection.id) => continue,
                 Ok(event) => event.text,
                 // this connection fell too far behind to be caught up op by
                 // op, so it gets the current state instead
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let (seq, state) = room.snapshot().await;
-                    snapshot_message(seq, state, &identity).encode()
+                    let role = *connection.role.borrow_and_update();
+                    snapshot_message(seq, state, &connection.actor, role).encode()
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
+            // a snapshot is the one frame that carries a client's own role
+            Ok(()) = connection.role.changed() => {
+                let (seq, state) = room.snapshot().await;
+                let role = *connection.role.borrow_and_update();
+                snapshot_message(seq, state, &connection.actor, role).encode()
+            }
         };
         if sink.send(Message::text(text.as_ref())).await.is_err() {
             break;
         }
     }
+    let _ = sink.close().await;
 }
 
 /// Best effort delivery to one client. A burst of refusals larger than the
@@ -335,8 +418,7 @@ fn refuse(direct: &mpsc::Sender<Arc<str>>, reason: &str) {
 async fn receive_loop(
     state: &AppState,
     room: &Arc<Room>,
-    identity: &Identity,
-    connection_id: u64,
+    connection: &Connection,
     mut stream: SplitStream<WebSocket>,
     direct: mpsc::Sender<Arc<str>>,
 ) {
@@ -347,8 +429,7 @@ async fn receive_loop(
                 handle_text(
                     state,
                     room,
-                    identity,
-                    connection_id,
+                    connection,
                     &direct,
                     &mut limiter,
                     text.as_str(),
@@ -365,8 +446,7 @@ async fn receive_loop(
 async fn handle_text(
     state: &AppState,
     room: &Arc<Room>,
-    identity: &Identity,
-    connection_id: u64,
+    connection: &Connection,
     direct: &mpsc::Sender<Arc<str>>,
     limiter: &mut RateLimiter,
     text: &str,
@@ -384,11 +464,11 @@ async fn handle_text(
             key,
             value,
         } => {
-            if !identity.role.can_edit() {
+            if !connection.role.borrow().can_edit() {
                 return refuse(direct, "edit role required");
             }
             match room
-                .apply_op(&state.pool, &identity.actor, client_seq, &key, value.0)
+                .apply_op(&state.pool, &connection.actor, client_seq, &key, value.0)
                 .await
             {
                 Ok(seq) => deliver(direct, ServerMessage::Ack { client_seq, seq }),
@@ -396,7 +476,7 @@ async fn handle_text(
             }
         }
         ClientMessage::Batch { client_seq, ops } => {
-            if !identity.role.can_edit() {
+            if !connection.role.borrow().can_edit() {
                 return refuse(direct, "edit role required");
             }
             if ops.is_empty() {
@@ -411,7 +491,7 @@ async fn handle_text(
                 return refuse(direct, "rate limit exceeded");
             }
             match room
-                .apply_batch(&state.pool, &identity.actor, client_seq, &ops)
+                .apply_batch(&state.pool, &connection.actor, client_seq, &ops)
                 .await
             {
                 Ok(seq) => deliver(direct, ServerMessage::Ack { client_seq, seq }),
@@ -427,9 +507,9 @@ async fn handle_text(
                 return refuse(direct, "presence too large");
             }
             room.relay_excluding(
-                connection_id,
+                connection.id,
                 &ServerMessage::Presence {
-                    actor: identity.actor.clone(),
+                    actor: connection.actor.clone(),
                     cursor,
                     selection,
                     viewport,

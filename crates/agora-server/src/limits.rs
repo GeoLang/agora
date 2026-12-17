@@ -50,6 +50,14 @@ pub const MAX_REPLAY_BYTES: i64 = 4 * 1024 * 1024;
 /// Lifetime of a share link session token, hours.
 pub const SESSION_TOKEN_LIFETIME_HOURS: i64 = 12;
 
+/// How often an open document socket checks its token and role again. Changes
+/// made through agora are checked at once, so this bounds how long an expired
+/// token or a dropped project membership keeps a socket open.
+pub const ACCESS_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long a socket whose access ended has to take the reason before it is cut.
+pub const ACCESS_ENDED_GRACE: Duration = Duration::from_secs(1);
+
 /// Entropy in a share link token, bytes.
 pub const SHARE_TOKEN_BYTES: usize = 16;
 

@@ -76,22 +76,42 @@ impl ProjectRole {
 /// project role or deliberately did not: `ProjectGrant::none()` reads as a
 /// decision where a bare `None` would not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProjectGrant(Option<DocumentRole>);
+pub struct ProjectGrant {
+    role: Option<DocumentRole>,
+    unanswered: bool,
+}
 
 impl ProjectGrant {
-    /// No project role. An unlinked document, no configured resolver, a caller
-    /// whose credential is not a platform token, or a ptolemy call that did not
-    /// answer all arrive here.
+    /// No project role. An unlinked document, no configured resolver or a caller
+    /// whose credential is not a platform token all arrive here.
     pub fn none() -> Self {
-        Self(None)
+        Self {
+            role: None,
+            unanswered: false,
+        }
+    }
+
+    /// Ptolemy did not answer, which grants nothing but settles nothing either.
+    pub fn unanswered() -> Self {
+        Self {
+            role: None,
+            unanswered: true,
+        }
     }
 
     pub fn of(role: DocumentRole) -> Self {
-        Self(Some(role))
+        Self {
+            role: Some(role),
+            unanswered: false,
+        }
     }
 
     pub fn role(self) -> Option<DocumentRole> {
-        self.0
+        self.role
+    }
+
+    pub fn is_unanswered(self) -> bool {
+        self.unanswered
     }
 }
 
@@ -200,7 +220,7 @@ impl ProjectAccess {
                 self.remember(document_id, user_id, project_id, role);
                 grant_of(role)
             }
-            Answer::Unsettled => ProjectGrant::none(),
+            Answer::Unsettled => ProjectGrant::unanswered(),
         }
     }
 
