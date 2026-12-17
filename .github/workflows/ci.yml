@@ -64,7 +64,6 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories
-          arguments: --show-stats
 
   coverage:
     runs-on: ubuntu-latest
