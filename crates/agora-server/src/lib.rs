@@ -12,6 +12,7 @@ pub mod links;
 pub mod notifications;
 pub mod projects;
 pub mod protocol;
+pub mod quotas;
 pub mod role;
 pub mod room;
 pub mod state;
@@ -32,6 +33,7 @@ use tower_http::cors::CorsLayer;
 use crate::auth::AuthConfig;
 use crate::limits::ACCESS_CHECK_INTERVAL;
 use crate::projects::ProjectAccess;
+use crate::quotas::UserQuotas;
 use crate::room::RoomRegistry;
 use crate::watches::Geoplumb;
 use crate::webhooks::Webhooks;
@@ -58,6 +60,7 @@ pub struct AppState {
     /// network unless [`AppState::with_webhooks`] says otherwise.
     pub webhooks: Webhooks,
     pub access_check_interval: Duration,
+    pub quotas: UserQuotas,
 }
 
 impl AppState {
@@ -73,6 +76,7 @@ impl AppState {
             geoplumb: None,
             webhooks: Webhooks::refusing_private_hosts(),
             access_check_interval: ACCESS_CHECK_INTERVAL,
+            quotas: UserQuotas::default(),
         }
     }
 
@@ -93,6 +97,11 @@ impl AppState {
 
     pub fn with_access_check_interval(mut self, interval: Duration) -> Self {
         self.access_check_interval = interval;
+        self
+    }
+
+    pub fn with_user_quotas(mut self, quotas: UserQuotas) -> Self {
+        self.quotas = quotas;
         self
     }
 }

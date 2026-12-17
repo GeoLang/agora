@@ -23,7 +23,7 @@ use crate::limits::{
     MAX_PRESENCE_BYTES, MAX_REPLAY_BYTES, RateLimiter,
 };
 use crate::links::live_link;
-use crate::protocol::{ClientMessage, Peer, ServerMessage};
+use crate::protocol::{ClientMessage, Peer, ServerMessage, client_seq_of};
 use crate::role::DocumentRole;
 use crate::room::{JoinError, Room, RoomEvent, oldest_retained_op, ops_between, replay_bytes};
 use crate::watches::watch_states;
@@ -415,6 +415,10 @@ fn refuse(direct: &mpsc::Sender<Arc<str>>, reason: &str) {
     deliver(direct, ServerMessage::error(reason));
 }
 
+fn refuse_frame(direct: &mpsc::Sender<Arc<str>>, client_seq: Option<i64>, reason: &str) {
+    deliver(direct, ServerMessage::refusal(client_seq, reason));
+}
+
 async fn receive_loop(
     state: &AppState,
     room: &Arc<Room>,
@@ -452,10 +456,10 @@ async fn handle_text(
     text: &str,
 ) {
     if !limiter.allow() {
-        return refuse(direct, "rate limit exceeded");
+        return refuse_frame(direct, client_seq_of(text), "rate limit exceeded");
     }
     let Ok(message) = serde_json::from_str::<ClientMessage>(text) else {
-        return refuse(direct, "malformed message");
+        return refuse_frame(direct, client_seq_of(text), "malformed message");
     };
 
     match message {
@@ -465,37 +469,37 @@ async fn handle_text(
             value,
         } => {
             if !connection.role.borrow().can_edit() {
-                return refuse(direct, "edit role required");
+                return refuse_frame(direct, Some(client_seq), "edit role required");
             }
             match room
                 .apply_op(&state.pool, &connection.actor, client_seq, &key, value.0)
                 .await
             {
                 Ok(seq) => deliver(direct, ServerMessage::Ack { client_seq, seq }),
-                Err(error) => refuse(direct, error.reason()),
+                Err(error) => refuse_frame(direct, Some(client_seq), error.reason()),
             }
         }
         ClientMessage::Batch { client_seq, ops } => {
             if !connection.role.borrow().can_edit() {
-                return refuse(direct, "edit role required");
+                return refuse_frame(direct, Some(client_seq), "edit role required");
             }
             if ops.is_empty() {
-                return refuse(direct, "batch carries no ops");
+                return refuse_frame(direct, Some(client_seq), "batch carries no ops");
             }
             if ops.len() > MAX_BATCH_OPS {
-                return refuse(direct, "batch too large");
+                return refuse_frame(direct, Some(client_seq), "batch too large");
             }
             // the frame itself was charged above, so the rest of its ops are
             // charged here and grouping ops buys none of them
             if !limiter.allow_many(ops.len() - 1) {
-                return refuse(direct, "rate limit exceeded");
+                return refuse_frame(direct, Some(client_seq), "rate limit exceeded");
             }
             match room
                 .apply_batch(&state.pool, &connection.actor, client_seq, &ops)
                 .await
             {
                 Ok(seq) => deliver(direct, ServerMessage::Ack { client_seq, seq }),
-                Err(error) => refuse(direct, &error.reason()),
+                Err(error) => refuse_frame(direct, Some(client_seq), &error.reason()),
             }
         }
         ClientMessage::Presence {

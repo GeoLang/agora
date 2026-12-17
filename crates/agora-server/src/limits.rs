@@ -172,8 +172,9 @@ pub const NOTIFICATION_EXCERPT_CHARS: usize = 160;
 /// with a fresh snapshot rather than dropped.
 pub const ROOM_BROADCAST_CAPACITY: usize = 256;
 
-/// Per connection buffer for messages addressed to one client.
-pub const DIRECT_CHANNEL_CAPACITY: usize = 32;
+/// Per connection buffer for messages addressed to one client. Room for an
+/// answer to every message the rate limit lets through in a second.
+pub const DIRECT_CHANNEL_CAPACITY: usize = MAX_CLIENT_MESSAGES_PER_SECOND;
 
 /// Oldest op seq worth keeping once the document is checkpointed at
 /// `checkpoint_seq`, leaving [`RECONNECT_TAIL_OPS`] behind it.

@@ -20,10 +20,10 @@ impl ApiError {
         }
     }
 
-    pub fn forbidden(message: &'static str) -> Self {
+    pub fn forbidden(message: impl Into<Cow<'static, str>>) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
-            message: Cow::Borrowed(message),
+            message: message.into(),
         }
     }
 

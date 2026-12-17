@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agora_server::assets::LATEST_READINGS_QUERY;
 use agora_server::auth::{AuthConfig, capability_token_hash};
 use agora_server::limits::{
     ATTACHMENT_GRACE_DAYS, MAX_ATTACHMENT_BYTES, MAX_BATCH_OPS, MAX_CLIENT_MESSAGES_PER_SECOND,
@@ -14,6 +15,7 @@ use agora_server::limits::{
 };
 use agora_server::projects::ProjectAccess;
 use agora_server::protocol::{BatchOp, OpValue, Peer};
+use agora_server::quotas::UserQuotas;
 use agora_server::role::DocumentRole;
 use agora_server::state::META_NAME_KEY;
 use agora_server::watches::{Geoplumb, run_due};
@@ -1417,6 +1419,120 @@ async fn a_room_is_dropped_once_its_last_connection_leaves() {
     assert!(!app.state.rooms.is_loaded(document_id).await);
 }
 
+/// One connection that is already taken, so whatever asks this pool for another
+/// waits until `held` is dropped.
+struct BusyPool {
+    pool: PgPool,
+    held: sqlx::pool::PoolConnection<sqlx::Postgres>,
+}
+
+async fn busy_pool(app: &TestApp) -> BusyPool {
+    let options = app.state.pool.connect_options();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.as_ref().clone())
+        .await
+        .expect("open a one connection pool");
+    let held = pool.acquire().await.expect("take the only connection");
+    BusyPool { pool, held }
+}
+
+fn editor_peer(actor: &str) -> Peer {
+    Peer {
+        actor: actor.to_string(),
+        name: actor.to_string(),
+        role: DocumentRole::Edit,
+    }
+}
+
+#[tokio::test]
+async fn a_document_that_is_slow_to_load_holds_up_no_other_document() {
+    let app = spawn_app().await;
+    let user = fresh_user();
+    let token = platform_token(&user);
+    let slow_document = create_document(&app, &token, "slow").await;
+    let other_document = create_document(&app, &token, "other").await;
+    let busy = busy_pool(&app).await;
+    let rooms = &app.state.rooms;
+
+    let mut loading = Box::pin(rooms.join(&busy.pool, slow_document, editor_peer(&user)));
+    assert!(
+        tokio::time::timeout(QUIET_TIMEOUT, &mut loading)
+            .await
+            .is_err(),
+        "the slow document loaded without its connection"
+    );
+
+    let joined = tokio::time::timeout(
+        MESSAGE_TIMEOUT,
+        rooms.join(&app.state.pool, other_document, editor_peer(&user)),
+    )
+    .await
+    .expect("the other document waited for the slow one")
+    .expect("join the other document");
+    tokio::time::timeout(
+        MESSAGE_TIMEOUT,
+        rooms.leave(other_document, joined.connection_id),
+    )
+    .await
+    .expect("leaving waited for the slow document");
+
+    drop(busy.held);
+    let joined = loading.await.expect("join the slow document");
+    assert!(rooms.is_loaded(slow_document).await);
+    rooms.leave(slow_document, joined.connection_id).await;
+    assert!(!rooms.is_loaded(slow_document).await);
+}
+
+#[tokio::test]
+async fn an_edit_that_is_slow_to_store_holds_up_no_other_document() {
+    let app = spawn_app().await;
+    let user = fresh_user();
+    let token = platform_token(&user);
+    let slow_document = create_document(&app, &token, "slow").await;
+    let other_document = create_document(&app, &token, "other").await;
+    let busy = busy_pool(&app).await;
+    let rooms = &app.state.rooms;
+
+    let editor = rooms
+        .join(&app.state.pool, slow_document, editor_peer(&user))
+        .await
+        .expect("join the slow document");
+    let mut storing = Box::pin(editor.room.apply_op(
+        &busy.pool,
+        &user,
+        1,
+        "layers/a",
+        Some(json!({"order": "a0"})),
+    ));
+    assert!(
+        tokio::time::timeout(QUIET_TIMEOUT, &mut storing)
+            .await
+            .is_err(),
+        "the edit was stored without its connection"
+    );
+    let mut joining = Box::pin(rooms.join(&app.state.pool, slow_document, editor_peer(&user)));
+    assert!(
+        tokio::time::timeout(QUIET_TIMEOUT, &mut joining)
+            .await
+            .is_err(),
+        "a join did not wait for the edit being stored"
+    );
+
+    tokio::time::timeout(
+        MESSAGE_TIMEOUT,
+        rooms.join(&app.state.pool, other_document, editor_peer(&user)),
+    )
+    .await
+    .expect("the other document waited for the slow edit")
+    .expect("join the other document");
+
+    drop(busy.held);
+    assert_eq!(storing.await.expect("store the edit"), 1);
+    let joined = joining.await.expect("the second join");
+    assert_eq!(joined.seq, 1, "the second join missed the edit");
+}
+
 #[tokio::test]
 async fn presence_reaches_the_others_with_a_server_actor_and_never_the_sender() {
     let app = spawn_app().await;
@@ -1859,6 +1975,69 @@ async fn a_batch_charges_the_rate_limit_for_every_op_it_carries() {
         send_batch_and_settle(&mut fresh, 1, full_batch()).await,
         1 + MAX_BATCH_OPS as i64
     );
+}
+
+#[tokio::test]
+async fn a_refused_edit_names_the_frame_it_refuses() {
+    let app = spawn_app().await;
+    let owner_token = platform_token(&fresh_user());
+    let document_id = create_document(&app, &owner_token, "refusals").await;
+    let guest_token = guest_session(&app, &owner_token, document_id, "view").await;
+
+    let mut reader = open(&app, document_id, &guest_token, None).await;
+    expect_join(&mut reader).await;
+    reader.send_op(7, "layers/a", json!({"order": "a0"})).await;
+    assert_eq!(
+        reader.expect_message("error").await,
+        json!({"type": "error", "clientSeq": 7, "reason": "edit role required"})
+    );
+    reader.close().await;
+
+    let mut editor = open(&app, document_id, &owner_token, None).await;
+    editor.skip_to("peers").await;
+    editor.send_op(1, "secrets/a", json!(true)).await;
+    assert_eq!(editor.skip_to("error").await["clientSeq"], 1);
+    let over_cap = (0..=MAX_BATCH_OPS)
+        .map(|index| batch_op(&format!("layers/l{index}"), json!({"order": "a0"})))
+        .collect();
+    editor.send_batch(2, over_cap).await;
+    assert_eq!(editor.skip_to("error").await["clientSeq"], 2);
+    editor
+        .send(json!({"type": "op", "clientSeq": 3, "key": "layers/a"}))
+        .await;
+    assert_eq!(
+        editor.skip_to("error").await,
+        json!({"type": "error", "clientSeq": 3, "reason": "malformed message"})
+    );
+    editor.send_text("not json").await;
+    assert_eq!(
+        editor.skip_to("error").await,
+        json!({"type": "error", "reason": "malformed message"})
+    );
+}
+
+#[tokio::test]
+async fn an_edit_past_the_rate_limit_is_refused_by_its_client_seq() {
+    let app = spawn_app().await;
+    let token = platform_token(&fresh_user());
+    let document_id = create_document(&app, &token, "rate refusals").await;
+    let mut client = open(&app, document_id, &token, None).await;
+    expect_join(&mut client).await;
+
+    // an unknown namespace is refused before the database, so the flood fits in one window
+    for client_seq in 1..=(MAX_CLIENT_MESSAGES_PER_SECOND as i64 * 4) {
+        client.send_op(client_seq, "secrets/a", json!(true)).await;
+    }
+
+    let mut rate_limited = 0;
+    while let Some(message) = client.try_next_message().await {
+        assert_eq!(message["type"], "error", "unexpected message {message}");
+        assert!(message["clientSeq"].is_i64(), "{message}");
+        if message["reason"] == "rate limit exceeded" {
+            rate_limited += 1;
+        }
+    }
+    assert!(rate_limited > 0, "the flood was never rate limited");
 }
 
 #[tokio::test]
@@ -3220,6 +3399,100 @@ async fn the_attachment_cap_takes_the_limit_and_refuses_one_byte_past_it() {
         attachment_rows(&app, document_id).await.len(),
         1,
         "the oversized upload was stored"
+    );
+}
+
+async fn spawn_app_with_quotas(quotas: UserQuotas) -> TestApp {
+    let auth = AuthConfig::new(TEST_SECRET).expect("test secret is long enough");
+    serve(AppState::new(test_pool().await, auth).with_user_quotas(quotas)).await
+}
+
+async fn create_document_response(app: &TestApp, token: &str) -> reqwest::Response {
+    app.client
+        .post(format!("{}/documents", app.http_base))
+        .bearer_auth(token)
+        .json(&json!({"name": "counted"}))
+        .send()
+        .await
+        .expect("create document")
+}
+
+async fn assert_quota_refusal(response: reqwest::Response, expected: &str) {
+    assert_eq!(response.status(), 403);
+    let body: Value = response.json().await.expect("json body");
+    assert_eq!(body["error"], expected);
+}
+
+#[tokio::test]
+async fn a_document_quota_holds_per_user_under_parallel_creates() {
+    let app = spawn_app_with_quotas(UserQuotas {
+        documents_per_user: Some(1),
+        ..UserQuotas::default()
+    })
+    .await;
+    let token = platform_token(&fresh_user());
+
+    let (first, second, third) = tokio::join!(
+        create_document_response(&app, &token),
+        create_document_response(&app, &token),
+        create_document_response(&app, &token),
+    );
+    let created = [&first, &second, &third]
+        .iter()
+        .filter(|response| response.status() == 201)
+        .count();
+    assert_eq!(created, 1, "parallel creates passed the quota together");
+
+    assert_quota_refusal(
+        create_document_response(&app, &token).await,
+        "quota reached: the limit on documents per user is 1",
+    )
+    .await;
+
+    let other_token = platform_token(&fresh_user());
+    assert_eq!(
+        create_document_response(&app, &other_token).await.status(),
+        201,
+        "one user's documents counted against another"
+    );
+}
+
+#[tokio::test]
+async fn attachment_quotas_count_files_and_bytes_until_the_sweep_deletes_them() {
+    let app = spawn_app_with_quotas(UserQuotas {
+        attachment_bytes_per_user: Some(100),
+        attachments_per_user: Some(2),
+        ..UserQuotas::default()
+    })
+    .await;
+    let token = platform_token(&fresh_user());
+    let first_document = create_document(&app, &token, "first").await;
+    let second_document = create_document(&app, &token, "second").await;
+    let upload = async |document_id: Uuid, size: usize| {
+        upload_attachment(&app, Some(&token), document_id, "image/png", vec![1; size]).await
+    };
+
+    assert_eq!(upload(first_document, 60).await.status(), 201);
+    assert_quota_refusal(
+        upload(second_document, 41).await,
+        "quota reached: the limit on attachment bytes per user is 100, 60 are used and this \
+         upload is 41, an attachment no map uses is deleted after 7 days",
+    )
+    .await;
+    assert_eq!(upload(second_document, 40).await.status(), 201);
+    assert_quota_refusal(
+        upload(second_document, 1).await,
+        "quota reached: the limit on attachments per user is 2, an attachment no map uses is \
+         deleted after 7 days",
+    )
+    .await;
+
+    age_attachments(&app, first_document, ATTACHMENT_GRACE_DAYS + 1).await;
+    sweep(&app).await;
+    assert_eq!(
+        upload(second_document, 60).await.status(),
+        201,
+        "a deleted attachment still counted"
     );
 }
 
@@ -5230,6 +5503,99 @@ async fn a_room_that_loads_after_an_asset_went_quiet_starts_it_offline() {
     // and the stale pass has nothing left to say about it
     agora_server::assets::mark_stale(&app.state.rooms, time::OffsetDateTime::now_utc()).await;
     assert!(client.try_next_message().await.is_none());
+}
+
+fn rows_read_from(plan: &Value, relation: &str) -> f64 {
+    let own = if plan["Relation Name"] == relation {
+        let returned = plan["Actual Rows"].as_f64().expect("actual rows");
+        let filtered = plan["Rows Removed by Filter"].as_f64().unwrap_or(0.0);
+        (returned + filtered) * plan["Actual Loops"].as_f64().expect("actual loops")
+    } else {
+        0.0
+    };
+    let nested: f64 = plan["Plans"].as_array().map_or(0.0, |plans| {
+        plans
+            .iter()
+            .map(|child| rows_read_from(child, relation))
+            .sum()
+    });
+    own + nested
+}
+
+#[tokio::test]
+async fn the_latest_readings_are_found_without_reading_the_history() {
+    let app = spawn_app().await;
+    let token = platform_token(&fresh_user());
+    let document_id = create_document(&app, &token, "busy twins").await;
+    let (feed_id, _) = feed_credential(&app, &token, document_id, 5).await;
+    let (second_feed_id, _) = feed_credential(&app, &token, document_id, 5).await;
+
+    // 2 assets with 2 kinds each, one reading a second for 5000 seconds, value = seconds elapsed
+    sqlx::query(
+        "insert into readings (feed_id, asset_id, kind, at, value)
+         select $1, asset_id, kind,
+             now() - interval '2 hours' + elapsed * interval '1 second', elapsed
+         from generate_series(1, 5000) elapsed,
+             unnest(array['TWIN-01', 'TWIN-02']) asset_id,
+             unnest(array['humidity', 'temperature']) kind",
+    )
+    .bind(feed_id)
+    .execute(&app.state.pool)
+    .await
+    .expect("store the history");
+    sqlx::query(
+        "insert into readings (feed_id, asset_id, kind, at, value)
+         values ($1, 'TWIN-02', 'humidity', now(), -1)",
+    )
+    .bind(second_feed_id)
+    .execute(&app.state.pool)
+    .await
+    .expect("store a newer reading from the other feed");
+    sqlx::query("analyze readings")
+        .execute(&app.state.pool)
+        .await
+        .expect("analyze");
+
+    let body = assets_of(&app, &token, document_id).await;
+    let assets = body["assets"].as_array().expect("an asset array");
+    let found: Vec<(&str, String, Value, Value)> = assets
+        .iter()
+        .map(|asset| {
+            (
+                asset["asset"].as_str().expect("an asset id"),
+                asset["feed"].as_str().expect("a feed id").to_string(),
+                value_of(asset, "humidity")["value"].clone(),
+                value_of(asset, "temperature")["value"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("TWIN-01", feed_id.to_string(), json!(5000.0), json!(5000.0)),
+            (
+                "TWIN-02",
+                second_feed_id.to_string(),
+                json!(-1.0),
+                json!(5000.0)
+            ),
+        ]
+    );
+
+    let explained: Value = sqlx::query_scalar(&format!(
+        "explain (analyze, format json) {}",
+        LATEST_READINGS_QUERY
+            .replace("$1", &format!("'{document_id}'::uuid"))
+            .replace("$2", "null")
+    ))
+    .fetch_one(&app.state.pool)
+    .await
+    .expect("explain the query");
+    let read = rows_read_from(&explained[0]["Plan"], "readings");
+    assert!(
+        (1.0..100.0).contains(&read),
+        "{read} of 20001 stored rows were read: {explained}"
+    );
 }
 
 #[tokio::test]

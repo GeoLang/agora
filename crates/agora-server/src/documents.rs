@@ -13,6 +13,7 @@ use crate::auth::Caller;
 use crate::error::ApiError;
 use crate::limits::MAX_USER_ID_BYTES;
 use crate::projects::{ProjectGrant, ProjectRole, widest_role};
+use crate::quotas::ensure_document_quota;
 use crate::role::DocumentRole;
 use crate::state::{DocumentState, valid_name};
 
@@ -180,6 +181,7 @@ pub async fn create_document(
     let document_id = Uuid::new_v4();
     let checkpoint = DocumentState::new(&name).snapshot();
     let mut transaction = state.pool.begin().await?;
+    ensure_document_quota(&mut transaction, &state.quotas, &caller.user_id).await?;
     sqlx::query(
         "insert into documents (id, name, created_by, checkpoint, checkpoint_seq, project_id)
          values ($1, $2, $3, $4, 0, $5)",

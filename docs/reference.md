@@ -26,6 +26,17 @@ Migrations run at startup. A pushed `v*` tag publishes the Dockerfile's image as
 | `PORT` | no | Port to listen on, `3000` by default, which is the internal port the platform's nginx routes `/agora/` to. |
 | `PTOLEMY_URL` | no | Ptolemy's base url, `http://` or `https://`. Turns on project roles, see below. Unset, only agora's own members reach a document, and startup says so. |
 | `GEOPLUMB_URL` | no | Geoplumb's base url, `http://` or `https://`. Turns on region watches, see below. Unset, creating a watch is a 400 and nothing is scheduled. |
+| `AGORA_MAX_ATTACHMENT_MEGABYTES_PER_USER` | no | Attachment storage one user may have. Unset, no limit. |
+| `AGORA_MAX_ATTACHMENTS_PER_USER` | no | Attachments one user may have. Unset, no limit. |
+| `AGORA_MAX_DOCUMENTS_PER_USER` | no | Documents one user may create. Unset, no limit. |
+
+The `AGORA_MAX_*` quotas are checked in the same transaction as the insert they
+limit, under a lock per user, so parallel requests cannot pass one together. A
+refusal is a 403 whose body names the limit, for example `quota reached: the limit
+on documents per user is 3`. A user is the token subject that created the row. An
+attachment counts until the sweep deletes it, described under Expiry below. No
+route deletes a document, so a document always counts. A value that is not a whole
+number refuses startup.
 
 Copy `.env.example` and fill it in. Nothing reads a `.env` file at runtime, the
 variables come from the environment.
@@ -209,7 +220,8 @@ credential and come from agora's own origin, so a stored script would be an
 editor's code running on the platform origin. Reads also carry
 `X-Content-Type-Options: nosniff`.
 
-Nothing caps how many attachments a document holds.
+Nothing caps how many attachments a document holds. `AGORA_MAX_ATTACHMENTS_PER_USER`
+and `AGORA_MAX_ATTACHMENT_MEGABYTES_PER_USER` cap what one user uploads.
 
 ### Expiry
 
@@ -504,7 +516,7 @@ digits, `-`, `_` or `.`. Anything else is refused.
 {"type": "liveness", "asset": "TWIN-03", "online": false, "at": "2026-08-25T12:00:16Z"}
 {"type": "watches", "watches": [{"id": "...", "name": "reservoir", "layer": "ndvi", "region": {}, "reducer": "mean", "intervalSeconds": 3600, "thresholdOp": "lt", "thresholdValue": 0.4, "createdBy": "user-1", "createdAt": "2026-08-30T09:00:00Z", "lastRunAt": null, "lastError": null}]}
 {"type": "watchReading", "watch": "...", "at": "2026-08-30T12:00:00Z", "value": 0.31, "count": 4096, "tripped": true}
-{"type": "error", "reason": "edit role required"}
+{"type": "error", "clientSeq": 5, "reason": "edit role required"}
 ```
 
 `readings`, `assets` and `liveness` carry no `seq` and are not ops. They come
@@ -521,6 +533,10 @@ and neither carries a `seq`.
 connection stays open, unless the credential itself is the problem, which is a
 4xx before the handshake completes. A document already at its peer cap is a third
 case: the handshake completes, then the server sends an `error` and closes.
+
+An `error` about an op or a batch carries its `clientSeq`. Nothing in that frame was
+applied, so a client takes its edit back. An `error` about anything else has no
+`clientSeq`.
 
 Apply ops in `seq` order. A client receives its own ops back alongside the `ack`,
 which is what keeps two tabs of one account in step.

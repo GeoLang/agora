@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- 2026-12-17: **a document with many sensor readings no longer stalls the others**.
+  Opening it read every reading of the last 30 days, and until that finished no
+  other document could be joined, left or sent a reading. Only the newest reading
+  of each asset and kind is read now, and one document never waits for another.
+- 2026-12-17: **a refused edit says which edit it was**. The `error` frame carries
+  the `clientSeq` of the refused op or batch, so a viewer can take that edit back.
 - 2026-12-17: **an open socket loses access when the user does**. A removed or
   demoted member, a guest on a revoked link and a user dropped from the project
   kept their role until the socket closed. Changes made in agora apply at once, and
@@ -13,6 +19,11 @@
 
 ### Added
 
+- 2026-12-17: **per user quotas, each off when unset**. Attachment megabytes,
+  attachment count and documents per user, through the `AGORA_MAX_*` variables in
+  `docs/reference.md`. A signed in user could create documents and upload 16 MiB
+  attachments without end. A refusal is a `403` with the limit in it. Migration 011
+  indexes the creator columns the checks count on.
 - 2026-10-19: **attachments take `application/geo+json`**, for a viewer layer
   too large to inline in a document value. Served with `nosniff` like images.
 

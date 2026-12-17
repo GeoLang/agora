@@ -19,6 +19,7 @@ use crate::limits::{
     ATTACHMENT_GRACE_DAYS, ATTACHMENT_SWEEP_INTERVAL_HOURS, ATTACHMENT_TOKEN_BYTES,
     MAX_ATTACHMENT_BYTES,
 };
+use crate::quotas::ensure_attachment_quota;
 use crate::room::current_state;
 
 /// An attachment never changes, so whoever has one never has to ask for it
@@ -101,6 +102,14 @@ pub async fn create_attachment(
     }
 
     let token = random_capability_token(ATTACHMENT_TOKEN_BYTES);
+    let mut transaction = state.pool.begin().await?;
+    ensure_attachment_quota(
+        &mut transaction,
+        &state.quotas,
+        &caller.user_id,
+        bytes.len() as i64,
+    )
+    .await?;
     sqlx::query(
         "insert into attachments (token_hash, doc_id, content_type, bytes, created_by)
          values ($1, $2, $3, $4, $5)",
@@ -110,8 +119,9 @@ pub async fn create_attachment(
     .bind(content_type)
     .bind(bytes.as_ref())
     .bind(&caller.user_id)
-    .execute(&state.pool)
+    .execute(&mut *transaction)
     .await?;
+    transaction.commit().await?;
 
     Ok((
         StatusCode::CREATED,

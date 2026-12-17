@@ -75,6 +75,17 @@ pub enum ClientMessage {
     },
 }
 
+pub fn client_seq_of(text: &str) -> Option<i64> {
+    #[derive(Deserialize)]
+    struct NumberedFrame {
+        #[serde(rename = "clientSeq")]
+        client_seq: i64,
+    }
+    serde_json::from_str::<NumberedFrame>(text)
+        .ok()
+        .map(|frame| frame.client_seq)
+}
+
 /// A message a sensor feed may send on the ingest socket.
 ///
 /// Unknown keys are tolerated here, unlike everywhere else agora reads input.
@@ -317,13 +328,20 @@ pub enum ServerMessage {
         at: String,
     },
     Error {
+        #[serde(rename = "clientSeq", skip_serializing_if = "Option::is_none")]
+        client_seq: Option<i64>,
         reason: String,
     },
 }
 
 impl ServerMessage {
     pub fn error(reason: impl Into<String>) -> Self {
+        Self::refusal(None, reason)
+    }
+
+    pub fn refusal(client_seq: Option<i64>, reason: impl Into<String>) -> Self {
         ServerMessage::Error {
+            client_seq,
             reason: reason.into(),
         }
     }
@@ -600,6 +618,11 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&ServerMessage::error("nope").encode()).unwrap(),
             json!({"type": "error", "reason": "nope"})
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&ServerMessage::refusal(Some(4), "nope").encode())
+                .unwrap(),
+            json!({"type": "error", "clientSeq": 4, "reason": "nope"})
         );
     }
 

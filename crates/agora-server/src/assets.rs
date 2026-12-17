@@ -110,6 +110,83 @@ impl AssetTracker {
     }
 }
 
+// postgres reads every stored row for a plain `distinct on`, millions on a busy feed
+pub const LATEST_READINGS_QUERY: &str = "with recursive series as (
+         select feed.id as feed_id, feed.interval_seconds, first_series.asset_id, first_series.kind
+         from feeds feed
+         cross join lateral (
+             select reading.asset_id, reading.kind
+             from readings reading
+             where reading.feed_id = feed.id
+             order by reading.asset_id, reading.kind
+             limit 1
+         ) first_series
+         where feed.doc_id = $1
+         union all
+         select series.feed_id, series.interval_seconds, next_series.asset_id, next_series.kind
+         from series
+         cross join lateral (
+             select reading.asset_id, reading.kind
+             from readings reading
+             where reading.feed_id = series.feed_id
+                 and (reading.asset_id, reading.kind) > (series.asset_id, series.kind)
+             order by reading.asset_id, reading.kind
+             limit 1
+         ) next_series
+     )
+     select distinct on (series.asset_id, series.kind)
+         series.asset_id, series.kind, latest.value, latest.at, series.feed_id,
+         series.interval_seconds
+     from series
+     cross join lateral (
+         select reading.feed_id, reading.asset_id, reading.kind, reading.value, reading.at
+         from readings reading
+         where (reading.feed_id, reading.asset_id, reading.kind, reading.at)
+             <= (series.feed_id, series.asset_id, series.kind,
+                 coalesce($2::timestamptz, 'infinity'::timestamptz))
+         -- ordered by time alone, postgres can walk the time index through every other asset
+         order by reading.feed_id desc, reading.asset_id desc, reading.kind desc, reading.at desc
+         limit 1
+     ) latest
+     where latest.feed_id = series.feed_id
+         and latest.asset_id = series.asset_id
+         and latest.kind = series.kind
+     order by series.asset_id, series.kind, latest.at desc";
+
+struct LatestReading {
+    asset: String,
+    kind: String,
+    value: f64,
+    at: OffsetDateTime,
+    feed_id: Uuid,
+    interval_seconds: i32,
+}
+
+async fn latest_readings(
+    pool: &PgPool,
+    document_id: Uuid,
+    upper_bound: Option<OffsetDateTime>,
+) -> Result<Vec<LatestReading>, sqlx::Error> {
+    let rows = sqlx::query(LATEST_READINGS_QUERY)
+        .bind(document_id)
+        .bind(upper_bound)
+        .fetch_all(pool)
+        .await?;
+
+    let mut readings = Vec::with_capacity(rows.len());
+    for row in rows {
+        readings.push(LatestReading {
+            asset: row.try_get("asset_id")?,
+            kind: row.try_get("kind")?,
+            value: row.try_get("value")?,
+            at: row.try_get("at")?,
+            feed_id: row.try_get("feed_id")?,
+            interval_seconds: row.try_get("interval_seconds")?,
+        });
+    }
+    Ok(readings)
+}
+
 /// What every asset on the document was doing when the room loaded, rebuilt
 /// from the readings themselves. A room holds no asset state between lives.
 pub async fn load_tracker(
@@ -117,32 +194,14 @@ pub async fn load_tracker(
     document_id: Uuid,
     now: OffsetDateTime,
 ) -> Result<AssetTracker, sqlx::Error> {
-    let rows = sqlx::query(
-        "select distinct on (reading.asset_id)
-             reading.asset_id, reading.feed_id, reading.at, feed.interval_seconds
-         from readings reading
-         join feeds feed on feed.id = reading.feed_id
-         where feed.doc_id = $1
-         order by reading.asset_id, reading.at desc",
-    )
-    .bind(document_id)
-    .fetch_all(pool)
-    .await?;
-
     let mut tracker = AssetTracker::default();
-    for row in rows {
-        let asset: String = row.try_get("asset_id")?;
-        let feed_id: Uuid = row.try_get("feed_id")?;
-        let interval_seconds: i32 = row.try_get("interval_seconds")?;
-        let latest_at: OffsetDateTime = row.try_get("at")?;
-        tracker.assets.insert(
-            asset,
-            TrackedAsset {
-                feed_id,
-                interval_seconds,
-                latest_at,
-                online: is_online(latest_at, interval_seconds, now),
-            },
+    for reading in latest_readings(pool, document_id, None).await? {
+        tracker.record(
+            &reading.asset,
+            reading.feed_id,
+            reading.interval_seconds,
+            reading.at,
+            now,
         );
     }
     Ok(tracker)
@@ -159,50 +218,33 @@ pub async fn asset_states(
     upper_bound: Option<OffsetDateTime>,
     now: OffsetDateTime,
 ) -> Result<Vec<AssetState>, sqlx::Error> {
-    let rows = sqlx::query(
-        "select distinct on (reading.asset_id, reading.kind)
-             reading.asset_id, reading.kind, reading.value, reading.at, reading.feed_id,
-             feed.interval_seconds
-         from readings reading
-         join feeds feed on feed.id = reading.feed_id
-         where feed.doc_id = $1 and ($2::timestamptz is null or reading.at <= $2)
-         order by reading.asset_id, reading.kind, reading.at desc",
-    )
-    .bind(document_id)
-    .bind(upper_bound)
-    .fetch_all(pool)
-    .await?;
-
-    // rows arrive grouped by asset, so one asset is finished before the next
+    // readings arrive grouped by asset, so one asset is finished before the next
     // starts and the feed with its newest reading is the one that reports it
     let mut states: Vec<AssetState> = Vec::new();
-    let mut newest: Option<(OffsetDateTime, i32)> = None;
-    for row in rows {
-        let asset: String = row.try_get("asset_id")?;
-        let feed_id: Uuid = row.try_get("feed_id")?;
-        let interval_seconds: i32 = row.try_get("interval_seconds")?;
-        let at: OffsetDateTime = row.try_get("at")?;
+    let mut newest_at: Option<OffsetDateTime> = None;
+    for reading in latest_readings(pool, document_id, upper_bound).await? {
+        let online = is_online(reading.at, reading.interval_seconds, now);
         let value = AssetValue {
-            kind: row.try_get("kind")?,
-            value: row.try_get("value")?,
-            at: rfc3339(at),
+            kind: reading.kind,
+            value: reading.value,
+            at: rfc3339(reading.at),
         };
 
         match states.last_mut() {
-            Some(state) if state.asset == asset => {
+            Some(state) if state.asset == reading.asset => {
                 state.values.push(value);
-                if newest.is_none_or(|(latest_at, _)| at > latest_at) {
-                    newest = Some((at, interval_seconds));
-                    state.feed = feed_id;
-                    state.online = is_online(at, interval_seconds, now);
+                if newest_at.is_none_or(|newest_at| reading.at > newest_at) {
+                    newest_at = Some(reading.at);
+                    state.feed = reading.feed_id;
+                    state.online = online;
                 }
             }
             _ => {
-                newest = Some((at, interval_seconds));
+                newest_at = Some(reading.at);
                 states.push(AssetState {
-                    asset,
-                    feed: feed_id,
-                    online: is_online(at, interval_seconds, now),
+                    asset: reading.asset,
+                    feed: reading.feed_id,
+                    online,
                     values: vec![value],
                 });
             }

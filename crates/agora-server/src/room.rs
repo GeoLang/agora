@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
-use tokio::sync::{Mutex, broadcast, watch};
+use tokio::sync::{Mutex, OnceCell, broadcast, watch};
 use uuid::Uuid;
 
 use crate::assets::{AssetTracker, load_tracker};
@@ -416,39 +416,59 @@ pub struct Joined {
     pub state: Value,
 }
 
+#[derive(Default)]
+struct RoomSlot {
+    room: Arc<OnceCell<Arc<Room>>>,
+    connections: usize,
+}
+
 /// The live rooms. A room is loaded on the first join and dropped when the last
 /// connection leaves, so an idle document costs nothing.
 pub struct RoomRegistry {
-    rooms: Mutex<HashMap<Uuid, Arc<Room>>>,
+    slots: Mutex<HashMap<Uuid, RoomSlot>>,
     next_connection_id: AtomicU64,
 }
 
 impl RoomRegistry {
     pub fn new() -> Self {
         Self {
-            rooms: Mutex::new(HashMap::new()),
+            slots: Mutex::new(HashMap::new()),
             next_connection_id: AtomicU64::new(1),
         }
     }
 
-    /// Subscribe, register the peer and capture the state under one lock, so no
-    /// op can slip between the snapshot a client gets and the stream it starts
-    /// listening to.
     pub async fn join(
         &self,
         pool: &PgPool,
         document_id: Uuid,
         peer: Peer,
     ) -> Result<Joined, JoinError> {
-        let mut rooms = self.rooms.lock().await;
-        let room = match rooms.get(&document_id) {
-            Some(room) => Arc::clone(room),
-            None => {
-                let room = Arc::new(Room::load(pool, document_id).await?);
-                rooms.insert(document_id, Arc::clone(&room));
-                room
-            }
+        let room = {
+            let mut slots = self.slots.lock().await;
+            let slot = slots.entry(document_id).or_default();
+            slot.connections += 1;
+            Arc::clone(&slot.room)
         };
+        let joined = self.enter(pool, document_id, peer, &room).await;
+        if joined.is_err() {
+            self.release(document_id).await;
+        }
+        joined
+    }
+
+    /// Subscribe, register the peer and capture the state under the room's lock,
+    /// so no op can slip between the snapshot a client gets and the stream it
+    /// starts listening to.
+    async fn enter(
+        &self,
+        pool: &PgPool,
+        document_id: Uuid,
+        peer: Peer,
+        room: &OnceCell<Arc<Room>>,
+    ) -> Result<Joined, JoinError> {
+        let room = room
+            .get_or_try_init(|| async { Room::load(pool, document_id).await.map(Arc::new) })
+            .await?;
 
         let mut inner = room.inner.lock().await;
         if inner.peers.len() >= MAX_PEERS_PER_DOCUMENT {
@@ -462,7 +482,7 @@ impl RoomRegistry {
             peer,
         });
         let joined = Joined {
-            room: Arc::clone(&room),
+            room: Arc::clone(room),
             connection_id,
             receiver,
             seq: inner.seq,
@@ -475,31 +495,43 @@ impl RoomRegistry {
     }
 
     pub async fn leave(&self, document_id: Uuid, connection_id: u64) {
-        let mut rooms = self.rooms.lock().await;
-        let Some(room) = rooms.get(&document_id).map(Arc::clone) else {
+        if let Some(room) = self.loaded(document_id).await {
+            let mut inner = room.inner.lock().await;
+            inner
+                .peers
+                .retain(|entry| entry.connection_id != connection_id);
+            room.relay(&ServerMessage::Peers {
+                peers: inner.peer_list(),
+            });
+        }
+        self.release(document_id).await;
+    }
+
+    async fn release(&self, document_id: Uuid) {
+        let mut slots = self.slots.lock().await;
+        let Some(slot) = slots.get_mut(&document_id) else {
             return;
         };
-        let mut inner = room.inner.lock().await;
-        inner
-            .peers
-            .retain(|entry| entry.connection_id != connection_id);
-        if inner.peers.is_empty() {
-            rooms.remove(&document_id);
-            return;
+        slot.connections -= 1;
+        if slot.connections == 0 {
+            slots.remove(&document_id);
         }
-        room.relay(&ServerMessage::Peers {
-            peers: inner.peer_list(),
-        });
     }
 
     pub async fn is_loaded(&self, document_id: Uuid) -> bool {
-        self.rooms.lock().await.contains_key(&document_id)
+        self.loaded(document_id).await.is_some()
     }
 
     /// The room for a document while one is loaded, which is what an ingested
     /// reading is fanned out through. A document nobody is looking at has none.
     pub async fn loaded(&self, document_id: Uuid) -> Option<Arc<Room>> {
-        self.rooms.lock().await.get(&document_id).map(Arc::clone)
+        let room = Arc::clone(&self.slots.lock().await.get(&document_id)?.room);
+        // this waits for a room that is loading, or its tracker misses the reading
+        let room = room
+            .get_or_try_init(|| std::future::ready(Err(())))
+            .await
+            .ok()?;
+        Some(Arc::clone(room))
     }
 
     /// Have every open connection on the document check its access again. Call
@@ -513,7 +545,12 @@ impl RoomRegistry {
     /// Every loaded room, so the stale sweep can walk them without holding the
     /// registry lock while it works.
     pub async fn loaded_rooms(&self) -> Vec<Arc<Room>> {
-        self.rooms.lock().await.values().map(Arc::clone).collect()
+        self.slots
+            .lock()
+            .await
+            .values()
+            .filter_map(|slot| slot.room.get().map(Arc::clone))
+            .collect()
     }
 }
 
