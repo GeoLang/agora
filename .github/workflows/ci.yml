@@ -65,7 +65,6 @@ jobs:
         with:
           command: check advisories
           arguments: --show-stats
-        continue-on-error: true
 
   coverage:
     runs-on: ubuntu-latest
