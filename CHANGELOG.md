@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- 2026-12-22: **a document with many region watches no longer delays the
+  watches of other documents**. The scheduler ran the oldest due watches first,
+  16 a tick, so 1000 watches on one document held back a single watch on another
+  for about 48 minutes. Each tick now takes the oldest due watch of every
+  document before the second of any.
 - 2026-12-22: the server does not start when `PLATFORM_JWT_SECRET` is only
   whitespace. 32 spaces used to pass. The check is
   `platform_auth::check_signing_secret`, and `auth::MIN_SECRET_LEN` is deleted.

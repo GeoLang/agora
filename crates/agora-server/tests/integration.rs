@@ -10,8 +10,8 @@ use agora_server::limits::{
     MAX_DOCUMENT_NAME_BYTES, MAX_DOCUMENT_STATE_BYTES, MAX_FEED_READINGS_PER_FRAME,
     MAX_INBOUND_FRAME_BYTES, MAX_KEY_BYTES, MAX_OP_VALUE_BYTES, MAX_PEERS_PER_DOCUMENT,
     MAX_PRESENCE_BYTES, MAX_READINGS_PER_WATCH, MAX_REGION_POSITIONS, MAX_REPLAY_BYTES,
-    MAX_USER_ID_BYTES, MAX_WATCH_READINGS_PAGE, MIN_WATCH_INTERVAL_SECONDS,
-    READINGS_RETENTION_DAYS, WEBHOOK_ATTEMPTS,
+    MAX_USER_ID_BYTES, MAX_WATCH_READINGS_PAGE, MAX_WATCH_RUNS_PER_TICK,
+    MIN_WATCH_INTERVAL_SECONDS, READINGS_RETENTION_DAYS, WEBHOOK_ATTEMPTS,
 };
 use agora_server::projects::ProjectAccess;
 use agora_server::protocol::{BatchOp, OpValue, Peer};
@@ -6629,6 +6629,39 @@ async fn a_watch_runs_again_once_its_interval_has_run_out() {
     make_watch_due(&app, watch_id).await;
     run_due(&app.state, time::OffsetDateTime::now_utc()).await;
     assert_eq!(stored_readings(&app, watch_id).await, 2);
+}
+
+#[tokio::test]
+async fn a_document_with_many_due_watches_leaves_room_for_another_in_the_same_tick() {
+    let _background = background_lock().await;
+    let stub = spawn_geoplumb_stub().await;
+    let app = spawn_app_with_geoplumb(&stub).await;
+    let owner_token = platform_token(&fresh_user());
+    let busy = create_document(&app, &owner_token, "busy").await;
+    let quiet = create_document(&app, &owner_token, "quiet").await;
+
+    let mut busy_watches = Vec::new();
+    for _ in 0..=MAX_WATCH_RUNS_PER_TICK {
+        let watch_id = created_watch(&app, &owner_token, busy, &watch_body()).await;
+        make_watch_oldest(&app, watch_id).await;
+        busy_watches.push(watch_id);
+    }
+    let quiet_watch = created_watch(&app, &owner_token, quiet, &watch_body()).await;
+    // newer than every watch of the busy document, older than leftovers of other tests
+    sqlx::query("update watches set created_at = to_timestamp(1) where id = $1")
+        .bind(quiet_watch)
+        .execute(&app.state.pool)
+        .await
+        .expect("age the quiet watch");
+
+    run_due(&app.state, time::OffsetDateTime::now_utc()).await;
+
+    assert_eq!(stored_readings(&app, quiet_watch).await, 1);
+    let mut busy_runs = 0;
+    for watch_id in busy_watches {
+        busy_runs += stored_readings(&app, watch_id).await;
+    }
+    assert!(busy_runs >= 1, "the busy document was not served");
 }
 
 #[tokio::test]

@@ -624,7 +624,8 @@ struct DueWatch {
     webhook_secret: Option<String>,
 }
 
-/// The watches whose interval has run out, oldest first.
+/// The watches whose interval has run out: the oldest of every document, then
+/// the second oldest of every document, and so on, oldest first within each.
 ///
 /// A watch that has never run sorts by when it was made rather than ahead of
 /// everything, so a new watch does not jump the queue in front of one that has
@@ -636,7 +637,10 @@ async fn due_watches(pool: &PgPool, now: OffsetDateTime) -> Result<Vec<DueWatch>
          from watches
          where last_run_at is null
             or last_run_at + interval_seconds * interval '1 second' <= $1
-         order by coalesce(last_run_at, created_at), id
+         order by row_number() over (
+                      partition by doc_id order by coalesce(last_run_at, created_at), id
+                  ),
+                  coalesce(last_run_at, created_at), id
          limit $2",
     )
     .bind(now)

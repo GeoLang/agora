@@ -370,7 +370,9 @@ can delete one, and deleting the document takes them with it.
 ### Running a watch
 
 A scheduler ticks every 30 seconds, takes the watches whose interval has run
-out, oldest first, and runs up to 16 of them one at a time. Each one is a
+out, and runs up to 16 of them one at a time. The oldest due watch of every
+document comes first, then the second oldest of every document, so a document
+with many watches does not delay the others. Each one is a
 `POST {GEOPLUMB_URL}/zonal/{layer}` carrying the region as a one feature
 collection at 30 metre resolution and no `t`, which leaves geoplumb on the
 layer's own window. They run one at a time because geoplumb reduces four regions
