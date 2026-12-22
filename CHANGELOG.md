@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
 ### Fixed
 
 - 2026-12-17: **a document with many sensor readings no longer stalls the others**.
