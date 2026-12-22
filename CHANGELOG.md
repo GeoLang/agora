@@ -29,6 +29,11 @@
 
 ### Changed
 
+- 2026-12-22: **reqwest is 0.13**. Root certificates for webhooks and calls to
+  ptolemy are read from the system, where they were built into the binary. Outside
+  the image, install `ca-certificates` or set `SSL_CERT_FILE`. Without either,
+  webhooks fail with "could not build the webhook client", and agora exits at
+  startup when a ptolemy or geoplumb url is set.
 - 2026-11-04: **token checks and the webhook guard come from `platform-auth` and
   `platform-webhook`**. A refused webhook url now reads "webhook host is inside
   the platform network", and "webhook url has no host" is gone because such a url

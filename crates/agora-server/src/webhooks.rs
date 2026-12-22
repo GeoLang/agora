@@ -108,3 +108,35 @@ impl Webhooks {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+
+    #[tokio::test]
+    async fn an_https_webhook_starts_a_tls_handshake() -> std::io::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let url = format!("https://{address}/hook");
+        let first_received_byte = async {
+            let (mut stream, _) = listener.accept().await?;
+            stream.read_u8().await
+        };
+        let webhooks = Webhooks::new(Duration::ZERO, PrivateHosts::AllowedForTestReceiver);
+        let first_byte = tokio::select! {
+            byte = first_received_byte => byte?,
+            result = webhooks.deliver(
+                &url,
+                None,
+                WATCH_TRIPPED_EVENT,
+                OffsetDateTime::UNIX_EPOCH,
+                Value::Null,
+            ) => panic!("delivery ended before a handshake: {result:?}"),
+        };
+        assert_eq!(first_byte, TLS_HANDSHAKE_RECORD);
+        Ok(())
+    }
+}
