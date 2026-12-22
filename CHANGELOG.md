@@ -8,6 +8,12 @@
   whitespace. 32 spaces used to pass. The check is
   `platform_auth::check_signing_secret`, and `auth::MIN_SECRET_LEN` is deleted.
 
+### Security
+
+- 2026-12-22: sqlx is 0.9.1, which removes `rsa` 0.9 (GHSA-c38w-74pg-36hr) from
+  `Cargo.lock`. `rsa` was listed for the MySQL driver, which agora does not build.
+  Building from source now needs Rust 1.94.
+
 ## [0.2.0] - 2026-12-22
 
 ### Fixed

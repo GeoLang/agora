@@ -9,4 +9,4 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/GeoLang/agora"
 authors = ["GeoLang <tiletopia@proton.me>"]
 description = "Live multiplayer session service for GeoLang composition documents"
-rust-version = "1.88"
+rust-version = "1.94"

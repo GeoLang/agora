@@ -5582,12 +5582,12 @@ async fn the_latest_readings_are_found_without_reading_the_history() {
         ]
     );
 
-    let explained: Value = sqlx::query_scalar(&format!(
+    let explained: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "explain (analyze, format json) {}",
         LATEST_READINGS_QUERY
             .replace("$1", &format!("'{document_id}'::uuid"))
             .replace("$2", "null")
-    ))
+    )))
     .fetch_one(&app.state.pool)
     .await
     .expect("explain the query");

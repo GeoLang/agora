@@ -383,9 +383,9 @@ pub async fn watch_states(
     pool: &PgPool,
     document_id: Uuid,
 ) -> Result<Vec<WatchState>, sqlx::Error> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "select {WATCH_COLUMNS} from watches where doc_id = $1 order by created_at, id"
-    ))
+    )))
     .bind(document_id)
     .fetch_all(pool)
     .await?;
@@ -468,13 +468,13 @@ pub async fn create_watch(
     }
 
     let watch_id = Uuid::new_v4();
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "insert into watches
              (id, doc_id, name, layer, region, reducer, interval_seconds, threshold_op,
               threshold_value, webhook_url, webhook_secret, created_by)
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
          returning {WATCH_COLUMNS}"
-    ))
+    )))
     .bind(watch_id)
     .bind(document_id)
     .bind(&name)
@@ -501,9 +501,9 @@ pub async fn list_watches(
     let grant = project_grant(&state, document_id, &caller).await?;
     let role = require_member(&state.pool, document_id, &caller.user_id, grant).await?;
 
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "select {WATCH_COLUMNS} from watches where doc_id = $1 order by created_at, id"
-    ))
+    )))
     .bind(document_id)
     .fetch_all(&state.pool)
     .await?;
