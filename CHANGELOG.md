@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- 2026-12-22: the server does not start when `PLATFORM_JWT_SECRET` is only
+  whitespace. 32 spaces used to pass. The check is
+  `platform_auth::check_signing_secret`, and `auth::MIN_SECRET_LEN` is deleted.
+
 ## [0.2.0] - 2026-12-22
 
 ### Fixed

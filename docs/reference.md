@@ -21,7 +21,7 @@ Migrations run at startup. A pushed `v*` tag publishes the Dockerfile's image as
 
 | Variable | Required | Meaning |
 | --- | --- | --- |
-| `PLATFORM_JWT_SECRET` | yes | Shared HS256 secret, 32 bytes or more. The same secret the other platform services validate. |
+| `PLATFORM_JWT_SECRET` | yes | Shared HS256 secret, 32 bytes or more and not only whitespace. The same secret the other platform services validate. |
 | `DATABASE_URL` | yes | Postgres connection string. Carries the TLS mode, see below. |
 | `PORT` | no | Port to listen on, `3000` by default, which is the internal port the platform's nginx routes `/agora/` to. |
 | `PTOLEMY_URL` | no | Ptolemy's base url, `http://` or `https://`. Turns on project roles, see below. Unset, only agora's own members reach a document, and startup says so. |

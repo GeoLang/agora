@@ -7,8 +7,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use platform_auth::{
-    InvalidToken, TokenAuthority, VerifiedToken, bearer_token, decode_token, subprotocol_token,
-    verify_token,
+    InvalidToken, TokenAuthority, VerifiedToken, WeakSecret, bearer_token, check_signing_secret,
+    decode_token, subprotocol_token, verify_token,
 };
 use rand::{RngCore, rng};
 use serde::{Deserialize, Serialize};
@@ -22,9 +22,6 @@ use crate::role::DocumentRole;
 
 /// Env var holding the shared HS256 secret.
 pub const SECRET_ENV: &str = "PLATFORM_JWT_SECRET";
-
-/// Shortest HS256 secret we accept, matching the other platform services.
-pub const MIN_SECRET_LEN: usize = 32;
 
 /// Audience that separates a share link session token from a platform token.
 ///
@@ -86,29 +83,16 @@ impl std::fmt::Debug for AuthConfig {
 }
 
 impl AuthConfig {
-    /// Reject a missing or short secret: HS256 with a short secret is
-    /// brute forceable, and this is the only way to build the gate.
-    pub fn new(secret: &str) -> Result<Self, String> {
-        if secret.is_empty() {
-            return Err(format!(
-                "{SECRET_ENV} is not set. Set it to 32+ random bytes shared with the other \
-                 platform services."
-            ));
-        }
-        if secret.len() < MIN_SECRET_LEN {
-            // the length, never the secret
-            return Err(format!(
-                "{SECRET_ENV} is {} bytes, need at least {MIN_SECRET_LEN}",
-                secret.len()
-            ));
-        }
+    pub fn new(secret: &str) -> Result<Self, WeakSecret> {
+        check_signing_secret(SECRET_ENV, secret)?;
         Ok(Self {
             secret: Arc::from(secret),
         })
     }
 
     pub fn from_env() -> Result<Self, String> {
-        Self::new(&std::env::var(SECRET_ENV).unwrap_or_default())
+        let secret = std::env::var(SECRET_ENV).map_err(|error| format!("{SECRET_ENV}: {error}"))?;
+        Self::new(&secret).map_err(|error| error.to_string())
     }
 
     /// Validate a platform token. `Validation::default()` pins HS256 and
@@ -340,11 +324,23 @@ mod tests {
 
     #[test]
     fn weak_secrets_are_refused() {
-        assert!(AuthConfig::new("").unwrap_err().contains("is not set"));
-        let error = AuthConfig::new("short-secret").unwrap_err();
-        assert!(error.contains("need at least 32"));
-        assert!(!error.contains("short-secret"));
-        assert!(AuthConfig::new(SECRET).is_ok());
+        for blank in ["", &" ".repeat(32)] {
+            assert_eq!(
+                AuthConfig::new(blank).unwrap_err(),
+                WeakSecret::Blank {
+                    variable: "PLATFORM_JWT_SECRET"
+                },
+                "{blank:?}"
+            );
+        }
+        assert_eq!(
+            AuthConfig::new("0123456789abcdef0123456789abcde").unwrap_err(),
+            WeakSecret::Short {
+                variable: "PLATFORM_JWT_SECRET",
+                bytes: 31
+            }
+        );
+        assert!(AuthConfig::new("0123456789abcdef0123456789abcdef").is_ok());
     }
 
     #[test]
