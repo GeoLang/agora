@@ -14,7 +14,7 @@ base64 = "0.22"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 hex = "0.4"
 # aws_lc_rs, not rust_crypto: rust_crypto pulls rsa 0.9 (RUSTSEC-2023-0071)
-jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 platform-auth = { git = "https://github.com/GeoLang/platform-crates.git", branch = "master" }
 platform-webhook = { git = "https://github.com/GeoLang/platform-crates.git", branch = "master" }
 rand = "0.9"

@@ -103,7 +103,7 @@ fn platform_token(subject: &str) -> String {
     encode(
         &Header::new(Algorithm::HS256),
         &claims,
-        &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+        &EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
     )
     .expect("sign a test token")
 }
@@ -3696,7 +3696,7 @@ fn bearer_subject(headers: &axum::http::HeaderMap) -> Option<String> {
         .strip_prefix("Bearer ")?;
     let claims = jsonwebtoken::decode::<Value>(
         raw,
-        &jsonwebtoken::DecodingKey::from_secret(TEST_SECRET.as_bytes()),
+        &jsonwebtoken::DecodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
         &jsonwebtoken::Validation::new(Algorithm::HS256),
     )
     .ok()?
@@ -4473,7 +4473,7 @@ fn tool_token(subject: &str, scopes: &[&str]) -> String {
     encode(
         &Header::new(Algorithm::HS256),
         &claims,
-        &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+        &EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
     )
     .expect("sign a tool token")
 }
@@ -4915,7 +4915,7 @@ async fn a_geolang_mcp_token_is_refused_everywhere_a_caller_is_expected() {
             "geolang_use": "mcp",
             "source_role": "editor"
         }),
-        &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+        &EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
     )
     .expect("sign an mcp token");
 
@@ -5322,7 +5322,7 @@ async fn a_feed_token_reaches_only_its_own_live_feed() {
             "doc": other_document_id,
             "agora_use": "feed"
         }),
-        &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+        &EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
     )
     .expect("sign a forged feed token");
     assert_eq!(
@@ -5339,7 +5339,7 @@ async fn a_feed_token_reaches_only_its_own_live_feed() {
             "doc": document_id,
             "agora_use": "feed"
         }),
-        &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+        &EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap(),
     )
     .expect("sign an unknown feed token");
     assert_eq!(

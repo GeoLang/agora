@@ -139,7 +139,7 @@ impl AuthConfig {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.set_audience(&[SESSION_AUDIENCE]);
         validation.required_spec_claims = ["exp", "aud"].into_iter().map(str::to_string).collect();
-        let key = DecodingKey::from_secret(self.secret.as_bytes());
+        let key = DecodingKey::from_secret(self.secret.as_bytes()).ok()?;
         let claims = decode::<SessionClaims>(token, &key, &validation)
             .ok()?
             .claims;
@@ -194,8 +194,8 @@ impl AuthConfig {
     }
 
     fn sign(&self, claims: &impl Serialize, failure: &'static str) -> Result<String, ApiError> {
-        let key = EncodingKey::from_secret(self.secret.as_bytes());
-        encode(&Header::new(Algorithm::HS256), claims, &key)
+        EncodingKey::from_secret(self.secret.as_bytes())
+            .and_then(|key| encode(&Header::new(Algorithm::HS256), claims, &key))
             .map_err(|_| ApiError::internal(failure))
     }
 }
@@ -330,7 +330,7 @@ mod tests {
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
     fn sign(claims: &serde_json::Value) -> String {
-        let key = EncodingKey::from_secret(SECRET.as_bytes());
+        let key = EncodingKey::from_secret(SECRET.as_bytes()).unwrap();
         encode(&Header::new(Algorithm::HS256), claims, &key).unwrap()
     }
 
