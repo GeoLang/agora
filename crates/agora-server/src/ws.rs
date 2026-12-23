@@ -379,11 +379,11 @@ async fn send_loop(
                 None => break,
             },
             relayed = fanned.recv() => match relayed {
-                Ok(event) if event.skip_connection == Some(connection.id) => continue,
-                Ok(event) => event.text,
-                // this connection fell too far behind to be caught up op by
-                // op, so it gets the current state instead
-                Err(broadcast::error::RecvError::Lagged(_)) => {
+                Ok(RoomEvent::Message { skip_connection, .. })
+                    if skip_connection == Some(connection.id) => continue,
+                Ok(RoomEvent::Message { text, .. }) => text,
+                // a lagged connection fell too far behind to be caught up op by op
+                Ok(RoomEvent::SnapshotNeeded) | Err(broadcast::error::RecvError::Lagged(_)) => {
                     let (seq, state) = room.snapshot().await;
                     let role = *connection.role.borrow_and_update();
                     snapshot_message(seq, state, &connection.actor, role).encode()
@@ -495,7 +495,7 @@ async fn handle_text(
                 return refuse_frame(direct, Some(client_seq), "rate limit exceeded");
             }
             match room
-                .apply_batch(&state.pool, &connection.actor, client_seq, &ops)
+                .apply_batch(&state.pool, &connection.actor, client_seq, ops)
                 .await
             {
                 Ok(seq) => deliver(direct, ServerMessage::Ack { client_seq, seq }),

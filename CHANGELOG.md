@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- 2026-12-23: **an edit being saved when its sender loses access no longer blocks the
+  document**. The op was stored but not sent to anyone, and every later edit was
+  refused until everyone left. It now reaches the other clients.
+- 2026-12-23: a document whose stored ops are ahead of the server, for example after a
+  second agora wrote to it, reloads on the next edit and sends everyone a snapshot.
+  Every edit was refused until everyone left.
 - 2026-12-22: **a document with many region watches no longer delays the
   watches of other documents**. The scheduler ran the oldest due watches first,
   16 a tick, so 1000 watches on one document held back a single watch on another

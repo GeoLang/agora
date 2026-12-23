@@ -66,6 +66,11 @@ impl BatchError {
         Self::whole(OpError::Database(error))
     }
 
+    fn is_seq_taken(&self) -> bool {
+        matches!(&self.error, OpError::Database(sqlx::Error::Database(error))
+            if error.constraint() == Some("ops_pkey"))
+    }
+
     pub fn reason(&self) -> String {
         match self.index {
             Some(index) => format!("op {index}: {}", self.error.reason()),
@@ -99,15 +104,23 @@ impl RoomInner {
     }
 }
 
-/// A message on its way to every connection in a room.
-///
-/// `skip_connection` is set for presence, which never goes back to the peer that
-/// sent it. It is a connection and not an actor, so two tabs of one account
-/// still see each other.
 #[derive(Clone)]
-pub struct RoomEvent {
-    pub skip_connection: Option<u64>,
-    pub text: Arc<str>,
+pub enum RoomEvent {
+    /// `skip_connection` is set for presence, which never goes back to the peer
+    /// that sent it. It is a connection and not an actor, so two tabs of one
+    /// account still see each other.
+    Message {
+        skip_connection: Option<u64>,
+        text: Arc<str>,
+    },
+    SnapshotNeeded,
+}
+
+struct ValidBatch {
+    actor: String,
+    client_seq: i64,
+    ops: Vec<BatchOp>,
+    document_name: Option<String>,
 }
 
 /// One document held in memory while at least one connection is on it. Every
@@ -116,7 +129,7 @@ pub struct RoomEvent {
 pub struct Room {
     pub document_id: Uuid,
     sender: broadcast::Sender<RoomEvent>,
-    inner: Mutex<RoomInner>,
+    inner: Arc<Mutex<RoomInner>>,
     assets: Mutex<AssetTracker>,
     access: watch::Sender<()>,
 }
@@ -135,12 +148,12 @@ impl Room {
         Ok(Self {
             document_id,
             sender,
-            inner: Mutex::new(RoomInner {
+            inner: Arc::new(Mutex::new(RoomInner {
                 state,
                 seq,
                 checkpoint_seq,
                 peers: Vec::new(),
-            }),
+            })),
             assets: Mutex::new(assets),
             access: watch::Sender::new(()),
         })
@@ -197,7 +210,7 @@ impl Room {
     /// far behind loses messages and is resynced with a snapshot, which is what
     /// keeps presence from queueing up behind a slow peer.
     pub fn relay(&self, message: &ServerMessage) {
-        let _ = self.sender.send(RoomEvent {
+        let _ = self.sender.send(RoomEvent::Message {
             skip_connection: None,
             text: message.encode(),
         });
@@ -206,7 +219,7 @@ impl Room {
     /// Fan out to everyone except one connection, which is how presence reaches
     /// the room without the sender being drawn its own cursor.
     pub fn relay_excluding(&self, connection_id: u64, message: &ServerMessage) {
-        let _ = self.sender.send(RoomEvent {
+        let _ = self.sender.send(RoomEvent::Message {
             skip_connection: Some(connection_id),
             text: message.encode(),
         });
@@ -215,7 +228,7 @@ impl Room {
     /// Validate, order, persist, apply and fan out one op. Returns the seq the
     /// server assigned.
     pub async fn apply_op(
-        &self,
+        self: &Arc<Self>,
         pool: &PgPool,
         actor: &str,
         client_seq: i64,
@@ -226,7 +239,7 @@ impl Room {
             key: key.to_string(),
             value: OpValue(value),
         };
-        self.apply_batch(pool, actor, client_seq, &[op])
+        self.apply_batch(pool, actor, client_seq, vec![op])
             .await
             .map_err(|failure| failure.error)
     }
@@ -244,11 +257,11 @@ impl Room {
     ///
     /// An empty batch is refused before this, in the websocket handler.
     pub async fn apply_batch(
-        &self,
+        self: &Arc<Self>,
         pool: &PgPool,
         actor: &str,
         client_seq: i64,
-        ops: &[BatchOp],
+        ops: Vec<BatchOp>,
     ) -> Result<i64, BatchError> {
         let mut document_name = None;
         for (index, op) in ops.iter().enumerate() {
@@ -259,8 +272,57 @@ impl Room {
                 document_name = Some(name);
             }
         }
+        let batch = ValidBatch {
+            actor: actor.to_string(),
+            client_seq,
+            ops,
+            document_name,
+        };
 
-        let mut inner = self.inner.lock().await;
+        // a closed connection drops a batch that is still waiting for this lock
+        let mut inner = Arc::clone(&self.inner).lock_owned().await;
+        let room = Arc::clone(self);
+        let pool = pool.clone();
+        // tokio finishes a spawned task after its connection is closed
+        let storing = tokio::spawn(async move {
+            match room.store(&pool, &mut inner, &batch).await {
+                Err(failure) if failure.is_seq_taken() => {
+                    room.reload(&pool, &mut inner).await?;
+                    room.store(&pool, &mut inner, &batch).await
+                }
+                stored => stored,
+            }
+        });
+        match storing.await {
+            Ok(stored) => stored,
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
+        }
+    }
+
+    async fn reload(&self, pool: &PgPool, inner: &mut RoomInner) -> Result<(), BatchError> {
+        let (state, seq, checkpoint_seq) = current_state(pool, self.document_id)
+            .await
+            .map_err(BatchError::database)?
+            .ok_or_else(|| BatchError::database(sqlx::Error::RowNotFound))?;
+        inner.state = state;
+        inner.seq = seq;
+        inner.checkpoint_seq = checkpoint_seq;
+        let _ = self.sender.send(RoomEvent::SnapshotNeeded);
+        Ok(())
+    }
+
+    async fn store(
+        &self,
+        pool: &PgPool,
+        inner: &mut RoomInner,
+        batch: &ValidBatch,
+    ) -> Result<i64, BatchError> {
+        let ValidBatch {
+            actor,
+            client_seq,
+            ops,
+            document_name,
+        } = batch;
         let writes = ops.iter().map(|op| (op.key.as_str(), op.value.0.as_ref()));
         if inner.state.projected_bytes(writes) > MAX_DOCUMENT_STATE_BYTES {
             return Err(BatchError::whole(OpError::StateTooLarge));

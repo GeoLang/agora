@@ -556,6 +556,10 @@ A connection that falls far enough behind to lose messages is sent a fresh
 `snapshot` instead of the ops it missed, so presence traffic can be dropped under
 load without costing anyone a consistent document.
 
+Every connection also gets a fresh `snapshot` when an edit finds that Postgres
+has ops the server has not applied, for example after a second agora wrote to the
+document. The edit is then stored on top of them.
+
 A `snapshot` also tells a client its own `actor` and `role`, so it can filter
 itself out of the peer list and know it is read only before an op is refused.
 

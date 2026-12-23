@@ -1533,6 +1533,176 @@ async fn an_edit_that_is_slow_to_store_holds_up_no_other_document() {
     assert_eq!(joined.seq, 1, "the second join missed the edit");
 }
 
+/// An app whose op commits wait until `held` is dropped. It has a schema to
+/// itself, so the trigger slows no other test down.
+struct SlowCommits {
+    app: TestApp,
+    held: sqlx::Transaction<'static, sqlx::Postgres>,
+}
+
+impl SlowCommits {
+    async fn wait_for_a_commit(&self) {
+        let waiting = async {
+            loop {
+                let found: bool = sqlx::query_scalar(
+                    "select exists (select from pg_locks
+                     where relation = 'commit_gate'::regclass and not granted)",
+                )
+                .fetch_one(&self.app.state.pool)
+                .await
+                .expect("read the locks");
+                if found {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(MESSAGE_TIMEOUT, waiting)
+            .await
+            .expect("no op reached its commit");
+    }
+}
+
+async fn slow_commits() -> SlowCommits {
+    let shared = test_pool().await;
+    let schema = format!("slow_commits_{}", Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("create schema {schema}")))
+        .execute(&shared)
+        .await
+        .expect("create a schema");
+    let options = shared.connect_options().as_ref().clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(TEST_POOL_CONNECTIONS + 2)
+        .connect_with(options.options([("search_path", schema.as_str())]))
+        .await
+        .expect("connect to the schema");
+    migrate(&pool).await.expect("migrations apply");
+    sqlx::raw_sql(
+        "create table commit_gate ();
+         create function wait_at_the_gate() returns trigger language plpgsql as $$
+         begin
+             lock table commit_gate in access share mode;
+             return null;
+         end $$;
+         create constraint trigger slow_commit after insert on ops
+             deferrable initially deferred
+             for each row execute function wait_at_the_gate();",
+    )
+    .execute(&pool)
+    .await
+    .expect("create the trigger");
+    let app = spawn_app_on(pool.clone()).await;
+    let mut held = pool.begin().await.expect("begin");
+    sqlx::query("lock table commit_gate in access exclusive mode")
+        .execute(&mut *held)
+        .await
+        .expect("close the gate");
+    SlowCommits { app, held }
+}
+
+#[tokio::test]
+async fn an_op_being_committed_when_its_sender_is_removed_reaches_the_others() {
+    let slow = slow_commits().await;
+    let app = &slow.app;
+    let token = platform_token(&fresh_user());
+    let member = fresh_user();
+    let document_id = create_document(app, &token, "team map").await;
+    set_member(app, &token, document_id, &member, "edit").await;
+    let mut owner_client = open(app, document_id, &token, None).await;
+    expect_join(&mut owner_client).await;
+    let mut member_client = open(app, document_id, &platform_token(&member), None).await;
+    expect_join(&mut member_client).await;
+
+    member_client
+        .send_op(1, "layers/roads", json!({"order": "a0"}))
+        .await;
+    slow.wait_for_a_commit().await;
+    remove_member(app, &token, document_id, &member).await;
+    member_client.expect_access_ended().await;
+    slow.held.rollback().await.expect("open the gate");
+
+    let relayed = owner_client.skip_to("op").await;
+    assert_eq!(relayed["seq"], 1);
+    assert_eq!(relayed["key"], "layers/roads");
+    owner_client
+        .send_op(1, "layers/rail", json!({"order": "a1"}))
+        .await;
+    assert_eq!(owner_client.skip_to("ack").await["seq"], 2);
+}
+
+#[tokio::test]
+async fn an_op_still_waiting_its_turn_when_its_sender_is_removed_is_dropped() {
+    let slow = slow_commits().await;
+    let app = &slow.app;
+    let token = platform_token(&fresh_user());
+    let member = fresh_user();
+    let document_id = create_document(app, &token, "team map").await;
+    set_member(app, &token, document_id, &member, "edit").await;
+    let mut owner_client = open(app, document_id, &token, None).await;
+    expect_join(&mut owner_client).await;
+    let mut member_client = open(app, document_id, &platform_token(&member), None).await;
+    expect_join(&mut member_client).await;
+
+    owner_client
+        .send_op(1, "layers/roads", json!({"order": "a0"}))
+        .await;
+    slow.wait_for_a_commit().await;
+    member_client
+        .send_op(1, "layers/late", json!({"order": "a1"}))
+        .await;
+    tokio::time::sleep(QUIET_TIMEOUT).await;
+    remove_member(app, &token, document_id, &member).await;
+    member_client.expect_access_ended().await;
+    slow.held.rollback().await.expect("open the gate");
+    assert_eq!(owner_client.skip_to("ack").await["seq"], 1);
+
+    owner_client
+        .send_op(2, "layers/rail", json!({"order": "a2"}))
+        .await;
+    assert_eq!(owner_client.skip_to("ack").await["seq"], 2);
+    let stored = stored_document(app, document_id, &token).await;
+    assert!(
+        stored["state"]["layers"].get("late").is_none(),
+        "a removed member's op was stored: {stored}"
+    );
+}
+
+#[tokio::test]
+async fn a_room_behind_the_stored_ops_catches_up_on_the_next_edit() {
+    let app = spawn_app().await;
+    let user = fresh_user();
+    let token = platform_token(&user);
+    let document_id = create_document(&app, &token, "two servers").await;
+    let mut editor = open(&app, document_id, &token, None).await;
+    expect_join(&mut editor).await;
+    let mut viewer = open(&app, document_id, &token, None).await;
+    expect_join(&mut viewer).await;
+
+    let other_server = restart(&app).await;
+    assert_eq!(
+        apply_ops_directly(&other_server, document_id, &user, 2).await,
+        2
+    );
+
+    editor
+        .send_op(1, "layers/roads", json!({"order": "a0"}))
+        .await;
+    assert_eq!(editor.skip_to("ack").await["seq"], 3);
+    let resynced = viewer.skip_to("snapshot").await;
+    for layer in ["l0", "l1"] {
+        assert!(
+            resynced["state"]["layers"].get(layer).is_some(),
+            "{layer} is missing from {resynced}"
+        );
+    }
+    assert_eq!(viewer.skip_to("op").await["seq"], 3);
+
+    editor
+        .send_op(2, "layers/rail", json!({"order": "a1"}))
+        .await;
+    assert_eq!(editor.skip_to("ack").await["seq"], 4);
+}
+
 #[tokio::test]
 async fn presence_reaches_the_others_with_a_server_actor_and_never_the_sender() {
     let app = spawn_app().await;
@@ -1809,7 +1979,7 @@ async fn the_document_state_cap_refuses_a_batch_that_no_single_op_would_trip() {
             &app.state.pool,
             &owner,
             client_seq,
-            &[
+            vec![
                 BatchOp {
                     key: "layers/m0".to_string(),
                     value: OpValue(Some(value.clone())),
