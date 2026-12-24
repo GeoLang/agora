@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-24
+
 ### Fixed
 
 - 2026-12-23: **an edit being saved when its sender loses access no longer blocks the
