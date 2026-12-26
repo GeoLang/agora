@@ -123,6 +123,10 @@ pub const MAX_REGION_BYTES: usize = 256 * 1024;
 /// config called it, and agora has no layer directory of its own.
 pub const MAX_LAYER_NAME_BYTES: usize = 128;
 
+/// Seconds after an alert on one asset in which a reading alert stays silent, so
+/// a value swinging around its limit does not send one alert per swing.
+pub const READING_ALERT_QUIET_SECONDS: i64 = 300;
+
 /// Longest accepted webhook url and shared secret, bytes.
 pub const MAX_WEBHOOK_URL_BYTES: usize = 2048;
 pub const MAX_WEBHOOK_SECRET_BYTES: usize = 256;

@@ -7231,6 +7231,180 @@ fn hex_of(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+async fn create_reading_alert(
+    app: &TestApp,
+    token: &str,
+    document_id: Uuid,
+    body: &Value,
+) -> reqwest::Response {
+    app.client
+        .post(format!(
+            "{}/documents/{document_id}/reading-alerts",
+            app.http_base
+        ))
+        .bearer_auth(token)
+        .json(body)
+        .send()
+        .await
+        .expect("create reading alert")
+}
+
+async fn list_reading_alerts(app: &TestApp, token: &str, document_id: Uuid) -> Value {
+    app.client
+        .get(format!(
+            "{}/documents/{document_id}/reading-alerts",
+            app.http_base
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("list reading alerts")
+        .json()
+        .await
+        .expect("json body")
+}
+
+#[tokio::test]
+async fn a_reading_past_its_limit_alerts_the_members_the_open_map_and_the_webhook_once() {
+    let stub = spawn_geoplumb_stub().await;
+    let app = spawn_app_with_geoplumb(&stub).await;
+    let receiver = spawn_receiver().await;
+    let owner_token = platform_token(&fresh_user());
+    let document_id = create_document(&app, &owner_token, "plant").await;
+    let viewer = fresh_user();
+    set_member(&app, &owner_token, document_id, &viewer, "view").await;
+    let viewer_token = platform_token(&viewer);
+    let alert = json!({
+        "name": "Boiler too hot",
+        "asset": "TWIN-03",
+        "kind": "temperature",
+        "thresholdOp": "gt",
+        "thresholdValue": 80.0,
+        "webhookUrl": receiver.url,
+        "webhookSecret": "a shared signing secret",
+    });
+    let created = create_reading_alert(&app, &owner_token, document_id, &alert).await;
+    assert_eq!(created.status(), 201);
+    let created: Value = created.json().await.expect("json body");
+    let alert_id = created["id"].clone();
+
+    let (_, feed_token) = feed_credential(&app, &owner_token, document_id, 5).await;
+    let mut open_map = open(&app, document_id, &viewer_token, None).await;
+    expect_join(&mut open_map).await;
+    let mut producer = open_ingest(&app, &feed_token).await;
+    for (asset, kind, value, second) in [
+        ("TWIN-03", "temperature", 79.0, 0),
+        ("TWIN-04", "temperature", 95.0, 1),
+        ("TWIN-03", "pressure", 95.0, 2),
+        ("TWIN-03", "temperature", 81.5, 3),
+        ("TWIN-03", "temperature", 85.0, 4),
+        ("TWIN-03", "temperature", 81.5, 3),
+    ] {
+        let at = format!("2026-12-25T12:00:0{second}Z");
+        ingest_and_settle(&mut producer, vec![reading_at(asset, kind, value, &at)]).await;
+    }
+
+    let relayed = open_map.skip_to("readingAlert").await;
+    assert_eq!(relayed["alert"], alert_id);
+    assert_eq!(relayed["asset"], "TWIN-03");
+    assert_eq!(relayed["value"], 81.5);
+    assert_eq!(relayed["at"], "2026-12-25T12:00:03Z");
+
+    for token in [&owner_token, &viewer_token] {
+        let listed = list_notifications(&app, token).await;
+        let listed = listed.as_array().expect("an array");
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0]["alertId"], alert_id);
+        assert_eq!(listed[0]["authorName"], "Boiler too hot");
+        assert_eq!(
+            listed[0]["excerpt"],
+            "TWIN-03 temperature is 81.5, above 80"
+        );
+    }
+
+    let deadline = std::time::Instant::now() + MESSAGE_TIMEOUT;
+    while receiver.delivered().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no webhook was delivered"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let delivered = receiver.delivered();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].headers["x-agora-event"], "reading.alert");
+    assert!(delivered[0].headers.contains_key("x-agora-signature"));
+    let event: Value = serde_json::from_slice(&delivered[0].body).expect("json body");
+    assert_eq!(event["data"]["alertId"], alert_id);
+    assert_eq!(event["data"]["value"], 81.5);
+    assert_eq!(event["data"]["thresholdValue"], 80.0);
+}
+
+#[tokio::test]
+async fn only_an_editor_makes_a_reading_alert_and_only_an_editor_reads_its_webhook() {
+    let stub = spawn_geoplumb_stub().await;
+    let app = spawn_app_with_geoplumb(&stub).await;
+    let owner_token = platform_token(&fresh_user());
+    let document_id = create_document(&app, &owner_token, "plant").await;
+    let viewer = fresh_user();
+    set_member(&app, &owner_token, document_id, &viewer, "view").await;
+    let viewer_token = platform_token(&viewer);
+    let alert = json!({
+        "name": "Any sensor cold",
+        "kind": "temperature",
+        "thresholdOp": "lt",
+        "thresholdValue": 2.0,
+        "webhookUrl": spawn_receiver().await.url,
+        "webhookSecret": "a shared signing secret",
+    });
+
+    let refused = create_reading_alert(&app, &viewer_token, document_id, &alert).await;
+    assert_eq!(refused.status(), 403);
+    for (key, value) in [
+        ("name", json!(" ")),
+        ("asset", json!("TWIN 03")),
+        ("kind", json!("")),
+        ("thresholdOp", json!("eq")),
+        ("webhookUrl", json!("ftp://example.test/hook")),
+        ("webhookSecret", json!("")),
+    ] {
+        let mut invalid = alert.clone();
+        invalid[key] = value;
+        let refused = create_reading_alert(&app, &owner_token, document_id, &invalid).await;
+        assert!(refused.status().is_client_error(), "{key} was accepted");
+    }
+    let created = create_reading_alert(&app, &owner_token, document_id, &alert).await;
+    assert_eq!(created.status(), 201);
+
+    let for_owner = list_reading_alerts(&app, &owner_token, document_id).await;
+    assert_eq!(for_owner[0]["asset"], Value::Null);
+    assert_eq!(for_owner[0]["webhookSecret"], "a shared signing secret");
+    let for_viewer = list_reading_alerts(&app, &viewer_token, document_id).await;
+    assert_eq!(for_viewer[0]["name"], "Any sensor cold");
+    assert!(for_viewer[0].get("webhookUrl").is_none());
+    assert!(for_viewer[0].get("webhookSecret").is_none());
+
+    let alert_url = format!(
+        "{}/documents/{document_id}/reading-alerts/{}",
+        app.http_base,
+        for_owner[0]["id"].as_str().expect("an id")
+    );
+    for (token, status) in [
+        (&viewer_token, 403),
+        (&owner_token, 204),
+        (&owner_token, 404),
+    ] {
+        let answer = app
+            .client
+            .delete(&alert_url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("delete reading alert");
+        assert_eq!(answer.status(), status);
+    }
+}
+
 #[tokio::test]
 async fn a_webhook_that_refuses_is_retried_and_leaves_the_reading_alone() {
     let _background = background_lock().await;

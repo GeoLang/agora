@@ -9,18 +9,24 @@
 
 use std::time::Duration;
 
-use platform_webhook::{PrivateHosts, WebhookUrl, pinned_client, signature};
+use platform_webhook::{
+    PrivateHosts, WebhookUrl, check_webhook_registration, pinned_client, signature,
+};
 use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::assets::rfc3339;
-use crate::limits::{WEBHOOK_ATTEMPTS, WEBHOOK_BACKOFF_SECONDS};
+use crate::error::ApiError;
+use crate::limits::{
+    MAX_WEBHOOK_SECRET_BYTES, MAX_WEBHOOK_URL_BYTES, WEBHOOK_ATTEMPTS, WEBHOOK_BACKOFF_SECONDS,
+};
 
 /// The event a tripped watch delivers, and the headers it carries. The same
 /// scheme ptolemy and tiletopia send, so a receiver written for one reads all
 /// three.
 pub const WATCH_TRIPPED_EVENT: &str = "watch.tripped";
+pub const READING_ALERT_EVENT: &str = "reading.alert";
 pub const EVENT_HEADER: &str = "X-Agora-Event";
 pub const DELIVERY_HEADER: &str = "X-Agora-Delivery";
 pub const SIGNATURE_HEADER: &str = "X-Agora-Signature";
@@ -109,10 +115,58 @@ impl Webhooks {
     }
 }
 
+/// A webhook url has to be one agora can post to. The scheme and host are
+/// checked here, and where it resolves to is checked again at delivery time.
+fn valid_webhook_url(url: &str) -> Result<WebhookUrl, String> {
+    if url.len() > MAX_WEBHOOK_URL_BYTES {
+        return Err("webhook url too long".to_string());
+    }
+    WebhookUrl::parse(url).map_err(|error| error.to_string())
+}
+
+pub async fn check_webhook_request(
+    webhooks: &Webhooks,
+    url: Option<&str>,
+    secret: Option<&str>,
+) -> Result<(), ApiError> {
+    if let Some(url) = url {
+        let url = valid_webhook_url(url).map_err(ApiError::bad_request)?;
+        check_webhook_registration(&url, webhooks.private_hosts)
+            .await
+            .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    }
+    if secret.is_some_and(|secret| secret.is_empty() || secret.len() > MAX_WEBHOOK_SECRET_BYTES) {
+        return Err(ApiError::bad_request("invalid webhook secret"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn a_webhook_url_must_be_http_with_a_host() {
+        assert!(valid_webhook_url("https://example.test/hook").is_ok());
+        assert!(valid_webhook_url("http://example.test:9000/hook").is_ok());
+        for url in [
+            "file:///etc/passwd",
+            "ftp://example.test/hook",
+            "gopher://example.test",
+            "javascript:alert(1)",
+            "data:text/plain,hi",
+            "not a url",
+            "",
+        ] {
+            assert!(valid_webhook_url(url).is_err(), "{url:?}");
+        }
+        let long = format!("https://example.test/{}", "a".repeat(MAX_WEBHOOK_URL_BYTES));
+        assert_eq!(
+            valid_webhook_url(&long),
+            Err("webhook url too long".to_string())
+        );
+    }
 
     const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 

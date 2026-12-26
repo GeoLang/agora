@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- 2026-12-25: **an alert when a sensor reading passes its limit**. It is set per
+  reading kind, for one asset or all of them. Members get a notification, an open
+  map gets a `readingAlert` frame, and a webhook can be called.
+
 ## [0.2.1] - 2026-12-24
 
 ### Fixed

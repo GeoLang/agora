@@ -20,6 +20,7 @@ use crate::limits::{
     MAX_INBOUND_FRAME_BYTES, MIN_FEED_INTERVAL_SECONDS, RateLimiter,
 };
 use crate::protocol::{FeedMessage, FeedReading, FeedReply, Reading, ServerMessage};
+use crate::reading_alerts::check_readings;
 use crate::state::valid_name;
 
 /// One sensor feed reporting to a document.
@@ -212,11 +213,11 @@ pub async fn ingest(
 
 /// One reading that has passed every check and is ready to store.
 #[derive(Debug, PartialEq)]
-struct AcceptedReading {
-    asset: String,
-    kind: String,
-    value: f64,
-    at: OffsetDateTime,
+pub struct AcceptedReading {
+    pub asset: String,
+    pub kind: String,
+    pub value: f64,
+    pub at: OffsetDateTime,
 }
 
 /// Anything a frame can be refused for. A feed is a device rather than a person,
@@ -279,6 +280,12 @@ async fn accept(
 
     store(&state.pool, feed.id, &accepted).await?;
     relay(state, feed, &accepted, now).await;
+    if let Err(error) = check_readings(state, feed.document_id, &accepted, now).await {
+        eprintln!(
+            "the reading alerts of document {} could not be checked: {error}",
+            feed.document_id
+        );
+    }
     Ok(accepted.len())
 }
 

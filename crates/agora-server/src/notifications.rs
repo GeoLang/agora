@@ -105,16 +105,23 @@ pub async fn record_comment_mentions(
     Ok(())
 }
 
-/// Tell everyone on the document that a watch crossed its threshold.
+#[derive(Debug, Clone, Copy)]
+pub enum NotificationSource {
+    Watch(Uuid),
+    ReadingAlert(Uuid),
+}
+
+/// Tell everyone on the document that a watch or a reading alert crossed its
+/// threshold.
 ///
 /// One row per current member, the acting user included: nobody acted, the
-/// watch did. `author_name` is the watch's name, so a listing reads the way a
+/// source did. `author_name` is the source's name, so a listing reads the way a
 /// mention does without a client having to know which kind it is holding.
-pub async fn record_watch_trip(
+pub async fn notify_members(
     pool: &PgPool,
     document_id: Uuid,
-    watch_id: Uuid,
-    watch_name: &str,
+    source: NotificationSource,
+    source_name: &str,
     excerpt: &str,
 ) -> Result<u64, sqlx::Error> {
     let recipients: Vec<String> =
@@ -125,17 +132,22 @@ pub async fn record_watch_trip(
     if recipients.is_empty() {
         return Ok(0);
     }
+    let (watch_id, alert_id) = match source {
+        NotificationSource::Watch(id) => (Some(id), None),
+        NotificationSource::ReadingAlert(id) => (None, Some(id)),
+    };
     let ids: Vec<Uuid> = recipients.iter().map(|_| Uuid::new_v4()).collect();
     let written = sqlx::query(
-        "insert into notifications (id, user_id, doc_id, watch_id, author_name, excerpt)
-         select id, user_id, $3, $4, $5, $6
+        "insert into notifications (id, user_id, doc_id, watch_id, alert_id, author_name, excerpt)
+         select id, user_id, $3, $4, $5, $6, $7
          from unnest($1::uuid[], $2::text[]) as recipient (id, user_id)",
     )
     .bind(&ids)
     .bind(&recipients)
     .bind(document_id)
     .bind(watch_id)
-    .bind(char_prefix(watch_name, NOTIFICATION_EXCERPT_CHARS))
+    .bind(alert_id)
+    .bind(char_prefix(source_name, NOTIFICATION_EXCERPT_CHARS))
     .bind(char_prefix(excerpt, NOTIFICATION_EXCERPT_CHARS))
     .execute(pool)
     .await?
@@ -143,8 +155,8 @@ pub async fn record_watch_trip(
     Ok(written)
 }
 
-/// One notification, from a mention or from a watch. Exactly one of
-/// `commentId` and `watchId` names what it is about.
+/// One notification, from a mention, a watch or a reading alert. Exactly one of
+/// `commentId`, `watchId` and `alertId` names what it is about.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationEntry {
@@ -153,6 +165,7 @@ pub struct NotificationEntry {
     doc_name: String,
     comment_id: Option<String>,
     watch_id: Option<Uuid>,
+    alert_id: Option<Uuid>,
     author_name: String,
     excerpt: String,
     #[serde(with = "time::serde::rfc3339")]
@@ -166,8 +179,8 @@ pub async fn list_notifications(
     caller: Caller,
 ) -> Result<Json<Vec<NotificationEntry>>, ApiError> {
     let rows = sqlx::query(
-        "select n.id, n.doc_id, d.name as doc_name, n.comment_id, n.watch_id, n.author_name,
-                n.excerpt, n.created_at, n.read_at
+        "select n.id, n.doc_id, d.name as doc_name, n.comment_id, n.watch_id, n.alert_id,
+                n.author_name, n.excerpt, n.created_at, n.read_at
          from notifications n join documents d on d.id = n.doc_id
          where n.user_id = $1
          order by n.created_at desc, n.id limit $2",
@@ -185,6 +198,7 @@ pub async fn list_notifications(
             doc_name: row.try_get("doc_name")?,
             comment_id: row.try_get("comment_id")?,
             watch_id: row.try_get("watch_id")?,
+            alert_id: row.try_get("alert_id")?,
             author_name: row.try_get("author_name")?,
             excerpt: row.try_get("excerpt")?,
             created_at: row.try_get("created_at")?,

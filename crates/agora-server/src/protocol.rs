@@ -321,6 +321,16 @@ pub enum ServerMessage {
         count: i64,
         tripped: bool,
     },
+    /// A reading passed the limit of a reading alert.
+    #[serde(rename = "readingAlert")]
+    ReadingAlert {
+        alert: Uuid,
+        name: String,
+        asset: String,
+        kind: String,
+        value: f64,
+        at: String,
+    },
     /// An asset started or stopped reporting.
     Liveness {
         asset: String,

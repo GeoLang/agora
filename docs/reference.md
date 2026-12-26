@@ -156,12 +156,15 @@ anything else. The websocket takes `agora:write`, even to read.
 | `GET /documents/{id}/watches` | The document's watches. The webhook url and secret are there only for a caller who can edit, and absent rather than null for anyone else. |
 | `DELETE /documents/{id}/watches/{watchId}` | Deletes a watch and its readings and notifications, edit role only. |
 | `GET /documents/{id}/watches/{watchId}/readings?since=<rfc3339>&limit=` | The watch's readings, oldest first, after `since`. |
+| `POST /documents/{id}/reading-alerts` | Registers a reading alert, edit role only. Returns the alert, webhook included. |
+| `GET /documents/{id}/reading-alerts` | The document's reading alerts. The webhook url and secret are there only for a caller who can edit. |
+| `DELETE /documents/{id}/reading-alerts/{alertId}` | Deletes a reading alert and its notifications, edit role only. |
 | `GET /documents/{id}/assets` | What every asset the document's feeds report is doing now. |
 | `GET /documents/{id}/assets/at?t=<rfc3339>` | The same as of `t`. A missing or unparsable `t` is a 400. |
 | `GET /attachments/{token}` | Reads an attachment. No credential beyond the token. |
 | `DELETE /links/{token}` | Revokes a share link, edit role only. |
 | `GET /links/{token}` | Resolves a link to `{"doc": "...", "role": "...", "sessionToken": "..."}`. |
-| `GET /notifications` | The caller's latest 50 mention and watch notifications, newest first. Hard capped, with no pagination and no total count, so a caller past 50 unread never sees the rest. |
+| `GET /notifications` | The caller's latest 50 mention, watch and reading alert notifications, newest first. Hard capped, with no pagination and no total count, so a caller past 50 unread never sees the rest. |
 | `POST /notifications/read` `{"ids": ["..."]}` | Marks the caller's notifications read, every unread one when `ids` is absent. |
 
 Bodies and query strings are read strictly. A key the route does not define is
@@ -327,6 +330,32 @@ Readings are kept for 30 days, and a sweep deletes what is older every hour.
 Nothing caps how many feeds a document holds or how many assets a feed reports,
 so the rate limit and the retention window are the only bounds on how many rows
 a feed can write.
+
+## Reading alerts
+
+```
+POST /documents/{id}/reading-alerts
+{"name": "Boiler too hot", "asset": "TWIN-03", "kind": "temperature", "thresholdOp": "gt", "thresholdValue": 80, "webhookUrl": "https://example.com/hook", "webhookSecret": "..."}
+```
+
+`asset` is optional, and without it every asset reporting `kind` is checked on its
+own. `thresholdOp` is `gt` or `lt`. The webhook is optional.
+
+An alert goes out on the reading that passes the limit where the one before it did
+not. Readings at or before the newest one checked are ignored. After an alert the
+same asset gets no other for 5 minutes, also when its value goes back and passes
+the limit again.
+
+Every member with a members table row gets a notification with `alertId` set,
+`authorName` the alert's name and `excerpt` such as `TWIN-03 temperature is 81.5, above 80`.
+Everyone with the map open gets a `readingAlert` frame. The webhook is sent as a
+watch's is, with the event `reading.alert`:
+
+```
+{"event": "reading.alert", "occurredAt": "...", "data": {"alertId": "...", "documentId": "...", "name": "Boiler too hot", "asset": "TWIN-03", "kind": "temperature", "value": 81.5, "thresholdOp": "gt", "thresholdValue": 80, "at": "..."}}
+```
+
+`lastError` has the reason of the newest delivery when it failed.
 
 ## Region watches
 
@@ -518,6 +547,7 @@ digits, `-`, `_` or `.`. Anything else is refused.
 {"type": "liveness", "asset": "TWIN-03", "online": false, "at": "2026-08-25T12:00:16Z"}
 {"type": "watches", "watches": [{"id": "...", "name": "reservoir", "layer": "ndvi", "region": {}, "reducer": "mean", "intervalSeconds": 3600, "thresholdOp": "lt", "thresholdValue": 0.4, "createdBy": "user-1", "createdAt": "2026-08-30T09:00:00Z", "lastRunAt": null, "lastError": null}]}
 {"type": "watchReading", "watch": "...", "at": "2026-08-30T12:00:00Z", "value": 0.31, "count": 4096, "tripped": true}
+{"type": "readingAlert", "alert": "...", "name": "Boiler too hot", "asset": "TWIN-03", "kind": "temperature", "value": 81.5, "at": "2026-12-25T12:00:03Z"}
 {"type": "error", "clientSeq": 5, "reason": "edit role required"}
 ```
 

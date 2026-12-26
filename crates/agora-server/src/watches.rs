@@ -3,7 +3,6 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use platform_webhook::{WebhookUrl, check_webhook_registration};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
@@ -18,16 +17,15 @@ use crate::documents::{project_grant, require_editor, require_member};
 use crate::error::ApiError;
 use crate::limits::{
     MAX_LAST_ERROR_CHARS, MAX_LAYER_NAME_BYTES, MAX_READINGS_PER_WATCH, MAX_REGION_BYTES,
-    MAX_REGION_POSITIONS, MAX_WATCH_READINGS_PAGE, MAX_WATCH_RUNS_PER_TICK,
-    MAX_WEBHOOK_SECRET_BYTES, MAX_WEBHOOK_URL_BYTES, MIN_RING_POSITIONS,
+    MAX_REGION_POSITIONS, MAX_WATCH_READINGS_PAGE, MAX_WATCH_RUNS_PER_TICK, MIN_RING_POSITIONS,
     MIN_WATCH_INTERVAL_SECONDS, WATCH_IDLE_TICK_SECONDS, WATCH_QUIET_SECONDS_BEFORE_BACKOFF,
     WATCH_TICK_SECONDS,
 };
-use crate::notifications::record_watch_trip;
+use crate::notifications::{NotificationSource, notify_members};
 use crate::projects::read_capped_body;
 use crate::protocol::{Reducer, ServerMessage, ThresholdOp, WatchState};
 use crate::state::valid_name;
-use crate::webhooks::WATCH_TRIPPED_EVENT;
+use crate::webhooks::{WATCH_TRIPPED_EVENT, check_webhook_request};
 
 /// Env var holding geoplumb's base url. Unset turns region watches off: a
 /// create is refused and nothing is scheduled.
@@ -300,15 +298,6 @@ fn valid_region(region: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// A webhook url has to be one agora can post to. The scheme and host are
-/// checked here, and where it resolves to is checked again at delivery time.
-fn valid_webhook_url(url: &str) -> Result<WebhookUrl, String> {
-    if url.len() > MAX_WEBHOOK_URL_BYTES {
-        return Err("webhook url too long".to_string());
-    }
-    WebhookUrl::parse(url).map_err(|error| error.to_string())
-}
-
 /// No `Debug`: `webhook_secret` is a signing key and must never reach a log
 /// line.
 #[derive(Deserialize)]
@@ -437,19 +426,12 @@ pub async fn create_watch(
             "threshold value is not a finite number",
         ));
     }
-    if let Some(url) = request.webhook_url.as_deref() {
-        let url = valid_webhook_url(url).map_err(ApiError::bad_request)?;
-        check_webhook_registration(&url, state.webhooks.private_hosts)
-            .await
-            .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    }
-    if request
-        .webhook_secret
-        .as_ref()
-        .is_some_and(|secret| secret.is_empty() || secret.len() > MAX_WEBHOOK_SECRET_BYTES)
-    {
-        return Err(ApiError::bad_request("invalid webhook secret"));
-    }
+    check_webhook_request(
+        &state.webhooks,
+        request.webhook_url.as_deref(),
+        request.webhook_secret.as_deref(),
+    )
+    .await?;
 
     match geoplumb.layer_kind(&request.layer).await? {
         None => {
@@ -774,10 +756,10 @@ fn trip_excerpt(watch: &DueWatch, value: f64) -> String {
 /// The notification is written first: a webhook that never answers must not
 /// cost the people on the document their alert.
 async fn alert(state: &AppState, watch: &DueWatch, value: f64, count: i64, at: OffsetDateTime) {
-    if let Err(error) = record_watch_trip(
+    if let Err(error) = notify_members(
         &state.pool,
         watch.document_id,
-        watch.id,
+        NotificationSource::Watch(watch.id),
         &watch.name,
         &trip_excerpt(watch, value),
     )
@@ -1041,28 +1023,6 @@ mod tests {
         ] {
             assert!(!valid_layer_name(layer), "{layer:?}");
         }
-    }
-
-    #[test]
-    fn a_webhook_url_must_be_http_with_a_host() {
-        assert!(valid_webhook_url("https://example.test/hook").is_ok());
-        assert!(valid_webhook_url("http://example.test:9000/hook").is_ok());
-        for url in [
-            "file:///etc/passwd",
-            "ftp://example.test/hook",
-            "gopher://example.test",
-            "javascript:alert(1)",
-            "data:text/plain,hi",
-            "not a url",
-            "",
-        ] {
-            assert!(valid_webhook_url(url).is_err(), "{url:?}");
-        }
-        let long = format!("https://example.test/{}", "a".repeat(MAX_WEBHOOK_URL_BYTES));
-        assert_eq!(
-            valid_webhook_url(&long),
-            Err("webhook url too long".to_string())
-        );
     }
 
     #[test]

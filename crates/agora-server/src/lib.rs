@@ -13,6 +13,7 @@ pub mod notifications;
 pub mod projects;
 pub mod protocol;
 pub mod quotas;
+pub mod reading_alerts;
 pub mod role;
 pub mod room;
 pub mod state;
@@ -154,6 +155,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/documents/{id}/watches/{watch_id}/readings",
             get(watches::list_watch_readings),
+        )
+        .route(
+            "/documents/{id}/reading-alerts",
+            post(reading_alerts::create_reading_alert).get(reading_alerts::list_reading_alerts),
+        )
+        .route(
+            "/documents/{id}/reading-alerts/{alert_id}",
+            delete(reading_alerts::delete_reading_alert),
         )
         .route("/documents/{id}/assets", get(assets::list_assets))
         .route("/documents/{id}/assets/at", get(assets::list_assets_at))
