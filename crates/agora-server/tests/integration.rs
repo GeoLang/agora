@@ -204,6 +204,36 @@ async fn mint_link(app: &TestApp, token: &str, document_id: Uuid, role: &str) ->
     body["token"].as_str().expect("a link token").to_string()
 }
 
+async fn list_links(app: &TestApp, token: &str, document_id: Uuid) -> Vec<Value> {
+    let response = app
+        .client
+        .get(format!("{}/documents/{document_id}/links", app.http_base))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("list links");
+    assert_eq!(response.status(), 200);
+    response.json().await.expect("json body")
+}
+
+async fn revoke_link(
+    app: &TestApp,
+    token: &str,
+    document_id: Uuid,
+    link_id: &str,
+) -> reqwest::StatusCode {
+    app.client
+        .delete(format!(
+            "{}/documents/{document_id}/links/{link_id}",
+            app.http_base
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("revoke link")
+        .status()
+}
+
 async fn resolve_link(app: &TestApp, link_token: &str) -> Value {
     let response = app
         .client
@@ -936,14 +966,9 @@ async fn a_share_link_admits_an_anonymous_reader_until_it_is_revoked() {
     let reason = send_and_refuse(&mut guest_client, 1, "layers/nope", json!({"order": "a0"})).await;
     assert_eq!(reason, "edit role required");
 
-    let revoked = app
-        .client
-        .delete(format!("{}/links/{link}", app.http_base))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .expect("revoke");
-    assert_eq!(revoked.status(), 204);
+    let links = list_links(&app, &token, document_id).await;
+    let link_id = links[0]["id"].as_str().expect("a link id");
+    assert_eq!(revoke_link(&app, &token, document_id, link_id).await, 204);
 
     let gone = app
         .client
@@ -976,12 +1001,9 @@ async fn revoking_a_link_closes_the_connections_it_opened() {
     let mut guest = open(&app, document_id, &guest_token, None).await;
     expect_join(&mut guest).await;
 
-    app.client
-        .delete(format!("{}/links/{link}", app.http_base))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .expect("revoke");
+    let links = list_links(&app, &token, document_id).await;
+    let link_id = links[0]["id"].as_str().expect("a link id");
+    assert_eq!(revoke_link(&app, &token, document_id, link_id).await, 204);
 
     guest.expect_access_ended().await;
     // the owner's own connection stays, and the guest leaves the peer list
@@ -2544,46 +2566,46 @@ async fn a_share_link_is_stored_only_as_a_hash() {
 }
 
 #[tokio::test]
-async fn a_raw_token_still_revokes_its_link() {
+async fn a_revoked_link_leaves_the_list_and_the_other_link_works_on() {
     let app = spawn_app().await;
-    let token = platform_token(&fresh_user());
-    let document_id = create_document(&app, &token, "revoke by raw token").await;
-    let link = mint_link(&app, &token, document_id, "view").await;
-    let session = resolve_link(&app, &link).await["sessionToken"]
-        .as_str()
-        .expect("a session token")
-        .to_string();
+    let owner = fresh_user();
+    let token = platform_token(&owner);
+    let document_id = create_document(&app, &token, "two links").await;
+    let view_link = mint_link(&app, &token, document_id, "view").await;
+    let edit_link = mint_link(&app, &token, document_id, "edit").await;
 
-    let revoked = app
-        .client
-        .delete(format!("{}/links/{link}", app.http_base))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .expect("revoke");
-    assert_eq!(revoked.status(), 204);
+    let links = list_links(&app, &token, document_id).await;
+    assert_eq!(links.len(), 2);
+    let edit = links
+        .iter()
+        .find(|link| link["role"] == "edit")
+        .expect("the edit link");
+    assert_eq!(edit["createdBy"], owner.as_str());
+    assert!(edit["createdAt"].is_string());
+    let listed = Value::from(links.clone()).to_string();
+    assert!(
+        !listed.contains(&view_link) && !listed.contains(&edit_link),
+        "the list has a working link in it"
+    );
 
-    let flag: bool = sqlx::query_scalar("select revoked from share_links where token_hash = $1")
-        .bind(capability_token_hash(&link))
-        .fetch_one(&app.state.pool)
-        .await
-        .expect("read the revoked flag");
-    assert!(flag, "revoking by the raw token missed the row");
+    // a link of one document cannot be revoked through another
+    let other_document = create_document(&app, &token, "another").await;
+    let edit_id = edit["id"].as_str().expect("a link id");
+    assert_eq!(
+        revoke_link(&app, &token, other_document, edit_id).await,
+        404
+    );
 
-    let gone = app
-        .client
-        .get(format!("{}/links/{link}", app.http_base))
-        .send()
-        .await
-        .expect("resolve a revoked link");
-    assert_eq!(gone.status(), 404);
-
-    let refused = connect_with_subprotocol(&app, document_id, &session, None).await;
-    assert_eq!(handshake_status(refused), Some(403));
+    assert_eq!(revoke_link(&app, &token, document_id, edit_id).await, 204);
+    assert_eq!(revoke_link(&app, &token, document_id, edit_id).await, 404);
+    let left = list_links(&app, &token, document_id).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["role"], "view");
+    assert_eq!(resolve_link(&app, &view_link).await["role"], "view");
 }
 
 #[tokio::test]
-async fn only_an_editor_can_mint_or_revoke_a_share_link() {
+async fn only_an_editor_can_mint_list_or_revoke_a_share_link() {
     let app = spawn_app().await;
     let owner = fresh_user();
     let token = platform_token(&owner);
@@ -2609,16 +2631,22 @@ async fn only_an_editor_can_mint_or_revoke_a_share_link() {
         .expect("mint as a reader");
     assert_eq!(minted.status(), 403);
 
+    let links = list_links(&app, &token, document_id).await;
+    let link_id = links[0]["id"].as_str().expect("a link id");
     let stranger = platform_token(&fresh_user());
-    for caller in [reader_token.as_str(), stranger.as_str()] {
-        let revoked = app
+    for (caller, refusal) in [(reader_token.as_str(), 403), (stranger.as_str(), 404)] {
+        let listed = app
             .client
-            .delete(format!("{}/links/{link}", app.http_base))
+            .get(format!("{}/documents/{document_id}/links", app.http_base))
             .bearer_auth(caller)
             .send()
             .await
-            .expect("revoke attempt");
-        assert_eq!(revoked.status(), 404, "a non editor revoked a link");
+            .expect("list attempt");
+        assert_eq!(listed.status(), refusal, "a non editor listed the links");
+        assert_eq!(
+            revoke_link(&app, caller, document_id, link_id).await,
+            refusal
+        );
     }
 
     let unknown = app

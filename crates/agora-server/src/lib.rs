@@ -135,7 +135,14 @@ pub fn router(state: AppState) -> Router {
             "/documents/{id}/members/{user_id}",
             put(documents::set_member).delete(documents::remove_member),
         )
-        .route("/documents/{id}/links", post(links::create_link))
+        .route(
+            "/documents/{id}/links",
+            post(links::create_link).get(links::list_links),
+        )
+        .route(
+            "/documents/{id}/links/{link_id}",
+            delete(links::revoke_link),
+        )
         .route(
             "/documents/{id}/feeds",
             post(feeds::create_feed).get(feeds::list_feeds),
@@ -177,10 +184,7 @@ pub fn router(state: AppState) -> Router {
             "/notifications/read",
             post(notifications::mark_notifications_read),
         )
-        .route(
-            "/links/{token}",
-            get(links::resolve_link).delete(links::revoke_link),
-        )
+        .route("/links/{token}", get(links::resolve_link))
         .route("/ws", get(ws::websocket))
         .layer(CorsLayer::permissive())
         .with_state(state)

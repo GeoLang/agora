@@ -3,6 +3,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -75,32 +76,66 @@ pub async fn create_link(
     Ok((StatusCode::CREATED, Json(CreatedLink { token })))
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkSummary {
+    id: String,
+    role: String,
+    created_by: String,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+}
+
+pub async fn list_links(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(document_id): Path<Uuid>,
+) -> Result<Json<Vec<LinkSummary>>, ApiError> {
+    let grant = project_grant(&state, document_id, &caller).await?;
+    require_editor(&state.pool, document_id, &caller.user_id, grant).await?;
+
+    let rows = sqlx::query(
+        "select token_hash, role, created_by, created_at from share_links
+         where doc_id = $1 and revoked = false
+         order by created_at desc, token_hash",
+    )
+    .bind(document_id)
+    .fetch_all(&state.pool)
+    .await?;
+    let links = rows
+        .iter()
+        .map(|row| {
+            Ok(LinkSummary {
+                id: row.try_get("token_hash")?,
+                role: row.try_get("role")?,
+                created_by: row.try_get("created_by")?,
+                created_at: row.try_get("created_at")?,
+            })
+        })
+        .collect::<Result<_, sqlx::Error>>()?;
+    Ok(Json(links))
+}
+
 pub async fn revoke_link(
     State(state): State<AppState>,
     caller: Caller,
-    Path(token): Path<String>,
+    Path((document_id, link_id)): Path<(Uuid, String)>,
 ) -> Result<StatusCode, ApiError> {
-    let token_hash = capability_token_hash(&token);
-    let row = sqlx::query("select doc_id from share_links where token_hash = $1")
-        .bind(&token_hash)
-        .fetch_optional(&state.pool)
-        .await?;
-    let missing = || ApiError::not_found("no such link");
-    let Some(row) = row else {
-        return Err(missing());
-    };
-    let document_id: Uuid = row.try_get("doc_id")?;
-    // a caller who cannot edit the document is told the link does not exist,
-    // so a token cannot be tested for existence
     let grant = project_grant(&state, document_id, &caller).await?;
-    require_editor(&state.pool, document_id, &caller.user_id, grant)
-        .await
-        .map_err(|_| missing())?;
+    require_editor(&state.pool, document_id, &caller.user_id, grant).await?;
 
-    sqlx::query("update share_links set revoked = true where token_hash = $1")
-        .bind(&token_hash)
-        .execute(&state.pool)
-        .await?;
+    let revoked = sqlx::query(
+        "update share_links set revoked = true
+         where token_hash = $1 and doc_id = $2 and revoked = false",
+    )
+    .bind(&link_id)
+    .bind(document_id)
+    .execute(&state.pool)
+    .await?
+    .rows_affected();
+    if revoked == 0 {
+        return Err(ApiError::not_found("no such link"));
+    }
     state.rooms.access_changed(document_id).await;
     Ok(StatusCode::NO_CONTENT)
 }

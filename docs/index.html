@@ -154,8 +154,9 @@
 <tr><td>GET</td><td><code>/documents/{id}</code></td><td>Its name, creation details, project and members. The state itself comes over the WebSocket</td></tr>
 <tr><td>PUT</td><td><code>/documents/{id}/project</code></td><td>Link the document to a project, or unlink it</td></tr>
 <tr><td>PUT / DELETE</td><td><code>/documents/{id}/members/{user_id}</code></td><td>Set or remove a member and role</td></tr>
-<tr><td>POST</td><td><code>/documents/{id}/links</code></td><td>Create a share link</td></tr>
-<tr><td>GET / DELETE</td><td><code>/links/{token}</code></td><td>Resolve or revoke a share link</td></tr>
+<tr><td>GET / POST</td><td><code>/documents/{id}/links</code></td><td>List or create share links</td></tr>
+<tr><td>DELETE</td><td><code>/documents/{id}/links/{linkId}</code></td><td>Revoke a share link</td></tr>
+<tr><td>GET</td><td><code>/links/{token}</code></td><td>Resolve a share link</td></tr>
 <tr><td>POST</td><td><code>/documents/{id}/attachments</code></td><td>Add an attachment</td></tr>
 <tr><td>GET</td><td><code>/attachments/{token}</code></td><td>Fetch an attachment blob</td></tr>
 <tr><td>POST / GET</td><td><code>/documents/{id}/feeds</code></td><td>Register a sensor feed and get its token / list the feeds</td></tr>

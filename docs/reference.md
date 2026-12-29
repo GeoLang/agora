@@ -148,6 +148,8 @@ anything else. The websocket takes `agora:write`, even to read.
 | `PUT /documents/{id}/members/{userId}` `{"role": "view"\|"edit"}` | Adds a member or changes their role, edit role only. Idempotent. |
 | `DELETE /documents/{id}/members/{userId}` | Removes a member, edit role only. |
 | `POST /documents/{id}/links` `{"role": "view"\|"edit"}` | Mints a share link, edit role only. Returns `{"token": "..."}`. |
+| `GET /documents/{id}/links` | The document's working share links, newest first, edit role only: `{"id", "role", "createdBy", "createdAt"}`. Never the token. |
+| `DELETE /documents/{id}/links/{linkId}` | Revokes a share link, edit role only. |
 | `POST /documents/{id}/attachments` | Stores one image or GeoJSON file against the document, edit role only. Raw body, `Content-Type` header. Returns `{"token": "...", "url": "/attachments/..."}`. |
 | `POST /documents/{id}/feeds` `{"name": "...", "intervalSeconds": 5}` | Registers a sensor feed, edit role only. Returns `{"id", "name", "intervalSeconds", "token"}`, and the token appears here and nowhere else. |
 | `GET /documents/{id}/feeds` | The document's feeds: `{"id", "name", "intervalSeconds", "createdBy", "createdAt"}`. Never the token. |
@@ -162,7 +164,6 @@ anything else. The websocket takes `agora:write`, even to read.
 | `GET /documents/{id}/assets` | What every asset the document's feeds report is doing now. |
 | `GET /documents/{id}/assets/at?t=<rfc3339>` | The same as of `t`. A missing or unparsable `t` is a 400. |
 | `GET /attachments/{token}` | Reads an attachment. No credential beyond the token. |
-| `DELETE /links/{token}` | Revokes a share link, edit role only. |
 | `GET /links/{token}` | Resolves a link to `{"doc": "...", "role": "...", "sessionToken": "..."}`. |
 | `GET /notifications` | The caller's latest 50 mention, watch and reading alert notifications, newest first. Hard capped, with no pagination and no total count, so a caller past 50 unread never sees the rest. |
 | `POST /notifications/read` `{"ids": ["..."]}` | Marks the caller's notifications read, every unread one when `ids` is absent. |
@@ -652,6 +653,9 @@ database read hands over no working link and no working attachment url. The raw
 token is returned once when it is minted and never again.
 
 ## Revoking a share link
+
+A share link has no end date. Its id in the list is the stored hash of its token,
+which opens nothing.
 
 Revoking stops link resolution, closes every websocket opened with a session token
 from that link and refuses new ones.

@@ -7,6 +7,9 @@
 - 2026-12-25: **an alert when a sensor reading passes its limit**. It is set per
   reading kind, for one asset or all of them. Members get a notification, an open
   map gets a `readingAlert` frame, and a webhook can be called.
+- 2026-12-28: **a list of a document's share links**. `GET /documents/{id}/links` has
+  who made each one and when. `DELETE /documents/{id}/links/{linkId}` revokes one and
+  replaces `DELETE /links/{token}`, which needed the link itself.
 
 ## [0.2.1] - 2026-12-24
 
