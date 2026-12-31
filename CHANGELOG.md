@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
 ### Added
 
 - 2026-12-25: **an alert when a sensor reading passes its limit**. It is set per
